@@ -1,28 +1,32 @@
 name: release
 
-# Build Linux .deb / macOS .dmg / Windows .msi installers with Briefcase, then publish the artifacts
-# (plus SHA256SUMS) to the GitHub Release. Triggered only when a Release is published or a v* tag is
-# pushed; ordinary pushes and pull requests never reach this workflow.
+# Build the macOS .dmg, Windows .msi, and Linux .deb / .rpm / Flatpak installers with Briefcase,
+# describe them in a signed update manifest, and publish everything to the GitHub Release in one
+# step. Runs only when a v* tag is pushed; ordinary pushes and pull requests never reach it.
 #
-# Signing status (first release): UNSIGNED.
-# - Windows: --adhoc-sign (no Authenticode signature). Future signing lives behind a
-#   WINDOWS_CODESIGN_PFX_BASE64 / WINDOWS_CODESIGN_PFX_PASSWORD secret pair.
-# - macOS: --adhoc-sign (Apple's "ad-hoc" identity, not notarized). Future notarization lives
-#   behind APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID / APPLE_CERT_* secrets.
-# - Linux: .deb is not code-signed in the Authenticode sense; downstream apt repos sign the
-#   index. The SHA256SUMS file is the integrity anchor for end users for this first release.
+# Jobs: version -> build (matrix) -> manifest -> sign (environment `release`) -> publish.
+#
+# - The installers themselves are still UNSIGNED (ad-hoc on Windows/macOS, no GPG on Linux).
+#   Authenticode / notarization are on the roadmap.
+# - What the in-app updater trusts is update-manifest.json (name, size, SHA-256 of every
+#   installer) signed with the owner's Ed25519 key (minisign format). The key lives only in the
+#   `release` environment's UPDATE_SIGNING_KEY secret (plus UPDATE_SIGNING_KEY_PASSWORD), the sign
+#   job needs a reviewer's approval, and only its signing step sees the secret.
+# - SHA256SUMS is still published for people who verify downloads by hand and for app versions
+#   from before signed manifests.
+#
+# The tag-only trigger is deliberate: the extra `release: published` trigger made every tag build
+# twice and let a hand-made release sit empty while (or after) its builds failed.
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the trailing comment
-# is the human-readable version tag.
+# is the human-readable version tag. The sign job uses only first-party actions/* steps.
 
 on:
-  release:
-    types: [published]
   push:
     tags:
       - 'v*'
 
-# Read-only by default; the publish job below elevates to contents: write to attach assets.
+# Read-only by default; only the publish job elevates to contents: write to attach assets.
 permissions:
   contents: read
 
@@ -31,8 +35,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  version:
+    name: Check the tag matches the app version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # v26.11.02 was tagged while pyproject still said 26.11.01; fail before building instead.
+      - name: Compare tag, version.py and [tool.briefcase] version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+          tag = os.environ["TAG"]
+          m = re.fullmatch(r"v(\d{2}\.\d{2}\.\d{2})(-rc[.\w-]*)?", tag)
+          if not m:
+              sys.exit(f"::error::tag {tag!r} is not vYY.MM.VV or vYY.MM.VV-rc.N")
+          src = open("src/searchmob_desktop/version.py", encoding="utf-8").read()
+          app = re.search(r'__version__ = "([^"]+)"', src).group(1)
+          with open("pyproject.toml", "rb") as fh:
+              bc = tomllib.load(fh)["tool"]["briefcase"]["version"]
+          if not (m.group(1) == app == bc):
+              sys.exit(f"::error::tag {m.group(1)} != version.py {app} or briefcase {bc}")
+          print(f"tag {tag} matches version {app}")
+          PY
+
   build:
     name: Build ${{ matrix.label }}
+    needs: [version]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -40,27 +74,29 @@ jobs:
       # inside a per-distro Docker container (--target), which sidesteps the runner's system-Python
       # mismatch that made native Linux builds fail before. deb/rpm/dmg/msi are required; the
       # Flatpak leg is marked experimental (continue-on-error) until it has proven stable in CI.
+      # --no-input makes any prompt an error instead of a hang or abort. Briefcase 0.4.7 asks for a
+      # GPG identity for deb/rpm, which aborted both legs of v26.11.02; --adhoc-sign skips it.
       matrix:
         include:
           - os: macos-latest
             label: macos-dmg
-            package_args: 'macOS --adhoc-sign'
+            package_args: 'macOS --adhoc-sign --no-input'
             artifact_glob: 'dist/*.dmg'
           - os: windows-latest
             label: windows-msi
-            package_args: 'windows --adhoc-sign'
+            package_args: 'windows --adhoc-sign --no-input'
             artifact_glob: 'dist/*.msi'
           - os: ubuntu-latest
             label: linux-deb
-            package_args: 'linux system -p deb --target ubuntu:24.04'
+            package_args: 'linux system -p deb --target ubuntu:24.04 --adhoc-sign --no-input'
             artifact_glob: 'dist/*.deb'
           - os: ubuntu-latest
             label: linux-rpm
-            package_args: 'linux system -p rpm --target fedora:41'
+            package_args: 'linux system -p rpm --target fedora:41 --adhoc-sign --no-input'
             artifact_glob: 'dist/*.rpm'
           - os: ubuntu-latest
             label: linux-flatpak
-            package_args: 'linux flatpak'
+            package_args: 'linux flatpak --no-input'
             artifact_glob: 'dist/*.flatpak'
             flatpak: true
             experimental: true
@@ -75,11 +111,12 @@ jobs:
           python-version: '3.12'
           cache: pip
 
+      # Briefcase is pinned: an unpinned upgrade (0.4.7's new Linux GPG prompt) broke a release.
       - name: Install Briefcase and the project
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install briefcase
+          pip install "briefcase==0.4.7"
           pip install -e ".[gui]"
 
       # Flatpak needs flatpak-builder plus the freedesktop runtime/SDK on the runner.
@@ -106,15 +143,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Publish to GitHub Release
+  manifest:
+    name: Stage assets and write the update manifest
     needs: [build]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download all installer artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -146,6 +183,123 @@ jobs:
           echo "Published artifacts:"
           cat dist/SHA256SUMS
 
+      # Standard library only; no secrets in this job.
+      - name: Write update-manifest.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 tools/update_signing.py manifest --dist dist --tag "$TAG" \
+            --out dist/update-manifest.json
+          cat dist/update-manifest.json
+
+      - name: Upload staged release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the manifest for signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-manifest
+          path: dist/update-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign the update manifest
+    needs: [manifest]
+    runs-on: ubuntu-24.04
+    # The owner is a required reviewer on this environment; its secrets exist nowhere else.
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install hash-pinned signing dependencies
+        run: |
+          python -m pip install --require-hashes --only-binary :all: --no-deps \
+            -r tools/release-signing-requirements.txt
+
+      - name: Download the manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: manifest
+
+      # The only step that sees the secrets. The tool reads them from its environment, prints only
+      # the key id, and writes nothing but the signature file.
+      - name: Sign update-manifest.json
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.UPDATE_SIGNING_KEY_PASSWORD }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python tools/update_signing.py sign --file manifest/update-manifest.json --tag "$TAG" \
+            --out manifest/update-manifest.json.minisig
+
+      - name: Upload the signature
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signature
+          path: manifest/update-manifest.json.minisig
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to GitHub Release
+    needs: [manifest, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install hash-pinned verification dependencies
+        run: |
+          python -m pip install --require-hashes --only-binary :all: --no-deps \
+            -r tools/release-signing-requirements.txt
+
+      - name: Download staged release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Download the signature
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signature
+          path: dist
+
+      # Same verifier and compiled-in public keys as the app: a release the app could not verify
+      # (wrong key, placeholder keys, altered manifest) is never published.
+      - name: Verify the signed manifest with the app's public keys
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python tools/update_signing.py verify --file dist/update-manifest.json \
+            --signature dist/update-manifest.json.minisig --tag "$TAG"
+
       # Required installers were enforced above; fail_on_unmatched_files is false so a missing
       # (experimental) Flatpak does not block publishing the rest.
       - name: Publish installers + SHA256SUMS to the GitHub Release
@@ -163,4 +317,6 @@ jobs:
             dist/*.rpm
             dist/*.flatpak
             dist/SHA256SUMS
+            dist/update-manifest.json
+            dist/update-manifest.json.minisig
           fail_on_unmatched_files: false
