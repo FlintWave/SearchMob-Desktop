@@ -154,6 +154,8 @@ class SettingsDialog(QDialog):
     themeChanged = Signal(str)
     historyCleared = Signal()
     rulesChanged = Signal()
+    # The update check or automatic-install switch changed (a staged update may need dropping).
+    updateSettingsChanged = Signal()
 
     def __init__(
         self,
@@ -1272,8 +1274,9 @@ class SettingsDialog(QDialog):
         auto.setEnabled(self._prefs.update_check_enabled)
         auto_sub = QLabel(
             tr(
-                "Downloads a new release, checks its signature, and installs it the next time "
-                "SearchMob is idle. Works for the macOS app and the per-user Windows install. "
+                "Off by default. Downloads a new release, checks its signature, and installs it "
+                "when SearchMob has been idle for a while and is not in front of you. Works for "
+                "the macOS app and the per-user Windows install. "
                 "Linux packages and per-machine Windows installs open in your system installer "
                 "instead; the Flatpak and source installs show the release page."
             )
@@ -1284,9 +1287,11 @@ class SettingsDialog(QDialog):
         def _on_toggled(checked: bool) -> None:
             self._save(replace(self._prefs, update_check_enabled=checked))
             auto.setEnabled(checked)
+            self.updateSettingsChanged.emit()
 
         def _on_auto_toggled(checked: bool) -> None:
             self._save(replace(self._prefs, update_auto_install=checked))
+            self.updateSettingsChanged.emit()
 
         cb.toggled.connect(_on_toggled)
         auto.toggled.connect(_on_auto_toggled)

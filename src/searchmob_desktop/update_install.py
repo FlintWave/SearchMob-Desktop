@@ -11,13 +11,18 @@ How SearchMob was installed decides what the updater may do:
   helper runs `msiexec /qn` for the current user and relaunches.
 * Windows per-machine, macOS bundles we cannot replace, Linux `.deb` / `.rpm`: HANDOFF. These need
   administrator rights, which the app never takes itself; the verified package is opened in the
-  system installer, which asks.
+  system installer, which asks. Linux packages are kept in a visible folder under the user's
+  Downloads (sandboxed installers such as the snap App Center cannot see /tmp).
 * Flatpak and pip/source installs: LINK. The release page opens instead.
 
 Helpers never get a shell string built from paths. The macOS helper is a fixed `/bin/sh -c` script
 taking paths as positional parameters. The Windows helper is a fixed PowerShell script whose values
 are inserted as single-quoted literals and sent with `-EncodedCommand`. Every tool is called by
 absolute path.
+
+While a helper runs, a marker file (`update_marker_path()`) holds its process id, and a starting
+copy of SearchMob refuses to run until the helper is done (see `update_in_progress`). The GUI also
+holds a single-instance lock, so a second copy cannot start in the middle of an update.
 """
 
 from __future__ import annotations
@@ -25,12 +30,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 import os
 import plistlib
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -38,11 +45,13 @@ from pathlib import Path
 from typing import Any, Final
 
 import httpx
+import platformdirs
 
 from searchmob_desktop.minisign import MAX_SIGNATURE_BYTES, PublicKey
 from searchmob_desktop.prefs import UserPreferences
 from searchmob_desktop.update import UpdateInfo, VersionTag
 from searchmob_desktop.update_download import (
+    PRIVATE_DIR_PREFIX,
     UpdateDownloadError,
     download_asset,
     fetch_small,
@@ -59,7 +68,9 @@ from searchmob_desktop.update_manifest import (
 )
 
 __all__ = [
+    "HANDOFF_DIR_PREFIX",
     "IDLE_QUIET_MS",
+    "SERVED_POSTPONE_CAP_MS",
     "InstallKind",
     "Installation",
     "Method",
@@ -72,21 +83,39 @@ __all__ = [
     "choose_asset",
     "cleanup_leftovers",
     "detect_installation",
+    "find_install_log",
+    "handoff_parent",
     "is_idle",
     "macos_helper_command",
     "prepare_update",
     "reconcile_attempt",
     "stage_macos_bundle",
+    "update_in_progress",
+    "update_marker_path",
     "windows_helper_command",
 ]
 
 # No keyboard or mouse input for this long before an automatic restart.
-IDLE_QUIET_MS: Final = 2 * 60 * 1000
+IDLE_QUIET_MS: Final = 10 * 60 * 1000
+# Requests served to browsers (LAN mode can keep them coming) postpone an automatic restart for
+# at most this long; after that they no longer count as work in progress.
+SERVED_POSTPONE_CAP_MS: Final = 30 * 60 * 1000
+# A helper marker older than this is stale whatever its process id says.
+MARKER_MAX_AGE_S: Final = 15 * 60.0
+# Prefix of the visible folder a Linux package is handed to the system installer from.
+HANDOFF_DIR_PREFIX: Final = "SearchMob-update-"
+# Hand-off folders are kept this long, so the system installer can still read the package.
+HANDOFF_KEEP_S: Final = 24 * 3600.0
+# A folder holding a failed install's log is kept this long so the failure can be looked into.
+FAILED_LOG_KEEP_S: Final = 7 * 24 * 3600.0
+INSTALL_LOG_NAME: Final = "install.log"
 
 _HDIUTIL: Final = "/usr/bin/hdiutil"
 _DITTO: Final = "/usr/bin/ditto"
 _OPEN: Final = "/usr/bin/open"
 _SH: Final = "/bin/sh"
+_DPKG_QUERY: Final = "/usr/bin/dpkg-query"
+_RPM: Final = "/usr/bin/rpm"
 # Prefix of the hidden staging folder made next to the macOS bundle.
 MACOS_STAGING_PREFIX: Final = ".searchmob-update-"
 
@@ -259,9 +288,9 @@ def detect_installation(
 
     if platform.startswith("linux") and str(root).startswith("/usr/"):
         probe = str(pkg / "__init__.py")
-        if runner(["dpkg-query", "-S", probe]):
+        if runner([_DPKG_QUERY, "-S", probe]):
             return Installation(InstallKind.LINUX_DEB, Method.HANDOFF, root=root)
-        if runner(["rpm", "-qf", probe]):
+        if runner([_RPM, "-qf", probe]):
             return Installation(InstallKind.LINUX_RPM, Method.HANDOFF, root=root)
     return Installation(InstallKind.UNMANAGED, Method.LINK)
 
@@ -273,6 +302,40 @@ def choose_asset(manifest: UpdateManifest, installation: Installation) -> Manife
         return None
     matches = [a for a in manifest.assets if a.name.lower().endswith(suffix)]
     return matches[0] if len(matches) == 1 else None
+
+
+def handoff_parent(home: Path | None = None) -> Path:
+    """The visible folder a Linux package is handed off from: Downloads, else the home folder.
+
+    Not /tmp: the snap App Center and other sandboxed installers cannot read it.
+    """
+    home_dir = (home or Path.home()).resolve()
+    with contextlib.suppress(Exception):
+        downloads = Path(platformdirs.user_downloads_dir()).resolve()
+        if downloads.is_dir() and downloads != home_dir and home_dir in downloads.parents:
+            return downloads
+    return home_dir
+
+
+def check_private_location(
+    workdir: Path,
+    installation: Installation,
+    *,
+    platform: str = sys.platform,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """On Windows, refuse a download folder outside the user's own profile.
+
+    `mkdtemp` cannot set Windows permissions; a folder under the profile inherits ACLs that keep
+    other accounts out, one elsewhere (a redirected TEMP) might not.
+    """
+    if not platform.startswith("win"):
+        return
+    env = os.environ if environ is None else environ
+    if not any(_is_relative_to(workdir, env.get(var)) for var in ("USERPROFILE", "LOCALAPPDATA")):
+        raise UpdateInstallError(
+            "The temporary folder is not inside your user profile, so the update was not saved."
+        )
 
 
 # --- Prepare ----------------------------------------------------------------------------------
@@ -334,8 +397,12 @@ async def prepare_update(
     asset = info.named_asset(entry.name)
     if asset is None:
         raise UpdateInstallError("The release is missing the installer its manifest lists.")
-    workdir = make_private_dir()
+    if installation.kind in (InstallKind.LINUX_DEB, InstallKind.LINUX_RPM):
+        workdir = make_private_dir(handoff_parent(), prefix=HANDOFF_DIR_PREFIX)
+    else:
+        workdir = make_private_dir()
     try:
+        check_private_location(workdir, installation)
         path = await download_asset(client, asset.download_url, entry, workdir)
         staged_app: Path | None = None
         staging_dir: Path | None = None
@@ -426,15 +493,17 @@ def stage_macos_bundle(
 
 # --- Apply ------------------------------------------------------------------------------------
 
-# Positional parameters: $1 pid, $2 new bundle, $3 current bundle, $4 download dir, $5 staging dir.
-# Waits up to two minutes for SearchMob to exit, swaps with two renames (restoring on failure),
-# cleans up, and relaunches whichever bundle is in place.
+# Positional parameters: $1 pid, $2 new bundle, $3 current bundle, $4 download dir, $5 staging dir,
+# $6 "1" to relaunch in the background, $7 the in-progress marker. Waits up to two minutes for
+# SearchMob to exit (and gives up, installing nothing, if it does not), swaps with two renames
+# (restoring on failure), cleans up, and relaunches whichever bundle is in place. `open -g` keeps
+# an automatic relaunch from taking focus.
 MACOS_HELPER_SCRIPT: Final = """\
-pid="$1"; new="$2"; dst="$3"; work="$4"; staging="$5"
+pid="$1"; new="$2"; dst="$3"; work="$4"; staging="$5"; background="$6"; marker="$7"
 n=0
 while kill -0 "$pid" 2>/dev/null; do
   n=$((n+1))
-  if [ "$n" -gt 600 ]; then exit 1; fi
+  if [ "$n" -gt 600 ]; then rm -f -- "$marker"; exit 1; fi
   sleep 0.2
 done
 old="$staging/previous.app"
@@ -446,11 +515,22 @@ if mv -- "$dst" "$old"; then
   fi
 fi
 rm -rf -- "$work"
-/usr/bin/open "$dst"
+rm -f -- "$marker"
+if [ "$background" = "1" ]; then
+  /usr/bin/open -g "$dst"
+else
+  /usr/bin/open "$dst"
+fi
 """
 
 
-def macos_helper_command(pid: int, prepared: PreparedUpdate) -> list[str]:
+def macos_helper_command(
+    pid: int,
+    prepared: PreparedUpdate,
+    *,
+    background: bool = True,
+    marker: Path | None = None,
+) -> list[str]:
     inst = prepared.installation
     if prepared.staged_app is None or prepared.staging_dir is None or inst.root is None:
         raise UpdateInstallError("The macOS update was not staged.")
@@ -464,6 +544,8 @@ def macos_helper_command(pid: int, prepared: PreparedUpdate) -> list[str]:
         str(inst.root),
         str(prepared.workdir),
         str(prepared.staging_dir),
+        "1" if background else "0",
+        str(marker or update_marker_path()),
     ]
 
 
@@ -472,24 +554,43 @@ def _ps_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+# Waits up to two minutes for this process and then for every other process running SearchMob's
+# program file to exit; if any is still running it installs nothing and does not relaunch. Then a
+# silent per-user `msiexec`; the download folder is removed only after a successful install, so
+# install.log survives a failure. An automatic relaunch starts minimized so it does not take focus.
 WINDOWS_HELPER_TEMPLATE: Final = """\
 $ErrorActionPreference = 'SilentlyContinue'
-$p = Get-Process -Id {pid}
-if ($p) {{ $p.WaitForExit(120000) | Out-Null }}
+$exe = {exe}
+$marker = {marker}
+Wait-Process -Id {pid} -Timeout 120
+if (Get-Process -Id {pid}) {{ Remove-Item -LiteralPath $marker -Force; exit 1 }}
+$others = @(Get-Process | Where-Object {{ $_.Path -eq $exe }})
+if ($others.Count -gt 0) {{ $others | Wait-Process -Timeout 120 }}
+if (@(Get-Process | Where-Object {{ $_.Path -eq $exe }}).Count -gt 0) {{
+  Remove-Item -LiteralPath $marker -Force
+  exit 1
+}}
 $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'
 $proc = Start-Process -FilePath $msiexec -ArgumentList {msi_args} -Wait -PassThru
 if ($proc -and ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010)) {{
   Remove-Item -LiteralPath {work} -Recurse -Force
 }}
-Start-Process -FilePath {exe}
+Remove-Item -LiteralPath $marker -Force
+Start-Process -FilePath $exe{window_style}
 """
 
 
-def windows_helper_script(pid: int, prepared: PreparedUpdate) -> str:
+def windows_helper_script(
+    pid: int,
+    prepared: PreparedUpdate,
+    *,
+    background: bool = True,
+    marker: Path | None = None,
+) -> str:
     inst = prepared.installation
     if inst.executable is None:
         raise UpdateInstallError("Could not find SearchMob's program file to restart it.")
-    msi, log = str(prepared.file), str(prepared.workdir / "install.log")
+    msi, log = str(prepared.file), str(prepared.workdir / INSTALL_LOG_NAME)
     # A double quote cannot appear in a Windows path; refuse rather than mis-quote if it does.
     if '"' in msi or '"' in log:
         raise UpdateInstallError("The update path is not safe to pass to the installer.")
@@ -499,15 +600,23 @@ def windows_helper_script(pid: int, prepared: PreparedUpdate) -> str:
         msi_args=_ps_literal(msi_args),
         work=_ps_literal(str(prepared.workdir)),
         exe=_ps_literal(str(inst.executable)),
+        marker=_ps_literal(str(marker or update_marker_path())),
+        window_style=" -WindowStyle Minimized" if background else "",
     )
 
 
 def windows_helper_command(
-    pid: int, prepared: PreparedUpdate, *, system_root: str | None = None
+    pid: int,
+    prepared: PreparedUpdate,
+    *,
+    system_root: str | None = None,
+    background: bool = True,
+    marker: Path | None = None,
 ) -> list[str]:
     root = system_root or os.environ.get("SystemRoot") or r"C:\Windows"
     powershell = str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
-    encoded = base64.b64encode(windows_helper_script(pid, prepared).encode("utf-16-le")).decode()
+    script = windows_helper_script(pid, prepared, background=background, marker=marker)
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode()
     return [
         powershell,
         "-NoProfile",
@@ -540,16 +649,127 @@ def check_prepared(prepared: PreparedUpdate) -> None:
         raise UpdateInstallError("The staged update changed on disk; discarding it.")
 
 
-def cleanup_leftovers(installation: Installation) -> int:
-    """Remove stale download folders (and, on macOS, stale staging folders). Never raises."""
+def _holds_recent_log(path: Path, now: float) -> bool:
+    try:
+        return now - (path / INSTALL_LOG_NAME).lstat().st_mtime < FAILED_LOG_KEEP_S
+    except OSError:
+        return False
+
+
+def cleanup_leftovers(installation: Installation, *, now: float | None = None) -> int:
+    """Remove stale download, hand-off and (macOS) staging folders. Never raises.
+
+    A download folder that still holds a recent failed install's log is kept, so the failure can be
+    reported and looked into; it goes once the log is a week old.
+    """
     removed = 0
+    when = time.time() if now is None else now
     with contextlib.suppress(Exception):
-        removed += remove_leftovers()
+        temp = Path(tempfile.gettempdir())
+        with contextlib.suppress(OSError):
+            for entry in temp.iterdir():
+                if entry.name.startswith(PRIVATE_DIR_PREFIX) and _holds_recent_log(entry, when):
+                    with contextlib.suppress(OSError):
+                        os.utime(entry, None)  # look fresh to the sweep below
+        removed += remove_leftovers([temp], now=when)
+        if installation.kind in (InstallKind.LINUX_DEB, InstallKind.LINUX_RPM):
+            removed += remove_leftovers(
+                [handoff_parent()],
+                prefixes=(HANDOFF_DIR_PREFIX,),
+                max_age_s=HANDOFF_KEEP_S,
+                now=when,
+            )
         if installation.kind is InstallKind.MACOS_APP and installation.root is not None:
             removed += remove_leftovers(
-                [installation.root.parent], prefixes=(MACOS_STAGING_PREFIX,)
+                [installation.root.parent], prefixes=(MACOS_STAGING_PREFIX,), now=when
             )
     return removed
+
+
+def find_install_log(parent: Path | None = None) -> Path | None:
+    """The newest install.log a failed Windows install left in a download folder, if any."""
+    root = parent or Path(tempfile.gettempdir())
+    logs: list[tuple[float, Path]] = []
+    with contextlib.suppress(OSError):
+        for entry in root.iterdir():
+            if not entry.name.startswith(PRIVATE_DIR_PREFIX) or entry.is_symlink():
+                continue
+            log = entry / INSTALL_LOG_NAME
+            with contextlib.suppress(OSError):
+                info = log.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    logs.append((info.st_mtime, log))
+    return max(logs)[1] if logs else None
+
+
+# --- In-progress marker -----------------------------------------------------------------------
+
+
+def update_marker_path() -> Path:
+    """Where the running helper's process id is recorded while it installs."""
+    return Path(platformdirs.user_config_dir("SearchMob", "FlintWave")) / "update-in-progress.json"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.WaitForSingleObject(handle, 0) == 0x102)  # WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def write_update_marker(helper_pid: int, path: Path | None = None) -> None:
+    """Record the helper's process id. Best effort: a missing marker only loses the guard."""
+    target = path or update_marker_path()
+    with contextlib.suppress(OSError):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"pid": int(helper_pid), "started": time.time()}), "utf-8")
+        os.replace(tmp, target)
+
+
+def update_in_progress(
+    path: Path | None = None,
+    *,
+    now: float | None = None,
+    pid_alive: Callable[[int], bool] = _pid_alive,
+) -> bool:
+    """True while an update helper is installing. A stale or unreadable marker is removed.
+
+    Stale means the helper process is gone or the marker is older than `MARKER_MAX_AGE_S`, so a
+    crashed helper never keeps SearchMob from starting for long.
+    """
+    target = path or update_marker_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        pid, started = int(data["pid"]), float(data["started"])
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, TypeError, KeyError):
+        pid, started = 0, 0.0
+    when = time.time() if now is None else now
+    if 0 <= when - started < MARKER_MAX_AGE_S and pid_alive(pid):
+        return True
+    with contextlib.suppress(OSError):
+        target.unlink()
+    return False
 
 
 def apply_update(
@@ -557,11 +777,14 @@ def apply_update(
     *,
     pid: int | None = None,
     popen: Callable[..., Any] = subprocess.Popen,
+    background: bool = True,
+    marker: Path | None = None,
 ) -> None:
     """Start the detached helper that installs `prepared` once this process exits.
 
-    The caller must quit the app promptly after this returns. Raises `UpdateInstallError` when the
-    update cannot be applied automatically.
+    `background` relaunches without taking focus (an automatic restart). The caller must quit the
+    app promptly after this returns. Raises `UpdateInstallError` when the update cannot be applied
+    automatically.
     """
     inst = prepared.installation
     if inst.method is not Method.AUTO:
@@ -575,19 +798,22 @@ def apply_update(
         "close_fds": True,
     }
     if inst.kind is InstallKind.MACOS_APP:
-        argv = macos_helper_command(my_pid, prepared)
+        argv = macos_helper_command(my_pid, prepared, background=background, marker=marker)
         kwargs["start_new_session"] = True
     elif inst.kind is InstallKind.WINDOWS_USER:
-        argv = windows_helper_command(my_pid, prepared)
+        argv = windows_helper_command(my_pid, prepared, background=background, marker=marker)
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
         )
     else:
         raise UpdateInstallError("This installation cannot be updated automatically.")
     try:
-        popen(argv, **kwargs)
+        helper = popen(argv, **kwargs)
     except OSError as exc:
         raise UpdateInstallError("Could not start the installer.") from exc
+    helper_pid = getattr(helper, "pid", None)
+    if isinstance(helper_pid, int):
+        write_update_marker(helper_pid, marker)
 
 
 # --- Idle and bookkeeping ---------------------------------------------------------------------
@@ -601,16 +827,23 @@ def is_idle(
     ms_since_input: int,
     require_quiet: bool = True,
     quiet_ms: int = IDLE_QUIET_MS,
+    window_in_use: bool = False,
+    served_busy_ms: int = 0,
 ) -> bool:
     """True when restarting now would interrupt nothing.
 
     Nothing running in the window (`busy_ops`: searches, AI answers, update work), nothing being
-    served to a browser, no dialog open, and (unless the owner pressed Restart now) no input for
-    `quiet_ms`.
+    served to a browser (for at most `SERVED_POSTPONE_CAP_MS` in a row), and no dialog open. An
+    automatic restart (`require_quiet`) also needs no input for `quiet_ms` and the window hidden,
+    minimized or in the background; Restart now skips those two.
     """
-    if busy_ops > 0 or served_in_flight > 0 or modal_open:
+    if busy_ops > 0 or modal_open:
         return False
-    return not require_quiet or ms_since_input >= quiet_ms
+    if served_in_flight > 0 and served_busy_ms < SERVED_POSTPONE_CAP_MS:
+        return False
+    if not require_quiet:
+        return True
+    return not window_in_use and ms_since_input >= quiet_ms
 
 
 def _code(version: str) -> int:

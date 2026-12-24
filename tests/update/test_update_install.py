@@ -15,12 +15,14 @@ import httpx
 import pytest
 import respx
 
+from searchmob_desktop import update_install
 from searchmob_desktop.prefs import UserPreferences
 from searchmob_desktop.update import VersionTag
 from searchmob_desktop.update_download import UpdateDownloadError
 from searchmob_desktop.update_install import (
     IDLE_QUIET_MS,
     MACOS_HELPER_SCRIPT,
+    SERVED_POSTPONE_CAP_MS,
     Installation,
     InstallKind,
     Method,
@@ -36,11 +38,16 @@ from searchmob_desktop.update_install import (
     prepare_update,
     reconcile_attempt,
     stage_macos_bundle,
+    update_in_progress,
     windows_helper_command,
     windows_helper_script,
 )
 from searchmob_desktop.update_manifest import ManifestError, parse_manifest
 from tests.update.support import asset_url, code, manifest_bytes, new_key, release_info
+
+# The real functions, captured before the autouse fixture in tests/conftest.py replaces them.
+REAL_HANDOFF_PARENT = update_install.handoff_parent
+REAL_MARKER_PATH = update_install.update_marker_path
 
 TAG = "v26.12.01"
 MSI = "SearchMob.Desktop-26.12.01.msi"
@@ -156,8 +163,8 @@ def test_windows_per_machine_install_is_handoff(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "owner,kind",
     [
-        ("dpkg-query", InstallKind.LINUX_DEB),
-        ("rpm", InstallKind.LINUX_RPM),
+        ("/usr/bin/dpkg-query", InstallKind.LINUX_DEB),
+        ("/usr/bin/rpm", InstallKind.LINUX_RPM),
         (None, InstallKind.UNMANAGED),
     ],
 )
@@ -462,8 +469,11 @@ def test_macos_helper_passes_paths_as_arguments_not_code(tmp_path: Path) -> None
         str(bundle),
         str(tmp_path / "w"),
         str(tmp_path / "s"),
+        "1",
+        str(update_install.update_marker_path()),
     ]
     assert str(bundle) not in argv[2]
+    assert macos_helper_command(1234, prepared, background=False)[9] == "0"
 
 
 def test_macos_helper_requires_a_staged_bundle(tmp_path: Path) -> None:
@@ -485,16 +495,25 @@ def test_macos_helper_script_swaps_bundles(tmp_path: Path) -> None:
     (new / "new").write_text("new")
     work = tmp_path / "work"
     work.mkdir()
-    script = MACOS_HELPER_SCRIPT.replace("/usr/bin/open", "true")
+    log = tmp_path / "open.log"
+    script = MACOS_HELPER_SCRIPT.replace("/usr/bin/open", f"echo >>{log}")
+    marker = tmp_path / "marker.json"
+    marker.write_text("{}")
     dead_pid = "999999999"
     subprocess.run(
-        ["/bin/sh", "-c", script, "x", dead_pid, str(new), str(dst), str(work), str(staging)],
+        [
+            *("/bin/sh", "-c", script, "x", dead_pid),
+            *(str(new), str(dst), str(work), str(staging), "1", str(marker)),
+        ],
         check=True,
         timeout=30,
         env={"PATH": "/usr/bin:/bin"},
     )
     assert (dst / "new").exists() and not (dst / "old").exists()
     assert not staging.exists() and not work.exists()
+    assert not marker.exists()
+    # An automatic restart relaunches in the background, without taking focus.
+    assert log.read_text().split() == ["-g", str(dst)]
 
 
 def test_windows_helper_quotes_values_as_literals(tmp_path: Path) -> None:
@@ -511,7 +530,7 @@ def test_windows_helper_quotes_values_as_literals(tmp_path: Path) -> None:
         file=Path("C:/Temp/searchmob-update-ab'c") / MSI,
     )
     script = windows_helper_script(42, prepared)
-    assert "Get-Process -Id 42" in script
+    assert "Wait-Process -Id 42 -Timeout 120" in script
     assert "'C:/Temp/searchmob-update-ab''c'" in script.replace("\\", "/")
     assert "SearchMob $env:X.exe'" in script.replace("\\", "/")
     assert "/qn" in script and "MSIINSTALLPERUSER=1" in script
@@ -587,6 +606,12 @@ def test_apply_update_refuses_non_auto_installs(inst: Installation, tmp_path: Pa
         ({"ms_since_input": 0, "require_quiet": False}, True),
         ({"busy_ops": 1, "require_quiet": False}, False),
         ({"served_in_flight": 2, "require_quiet": False}, False),
+        # The window in front of the user holds off an automatic restart, not Restart now.
+        ({"window_in_use": True}, False),
+        ({"window_in_use": True, "require_quiet": False}, True),
+        # Browser requests hold off a restart only for so long (LAN mode can keep them coming).
+        ({"served_in_flight": 1, "served_busy_ms": SERVED_POSTPONE_CAP_MS - 1}, False),
+        ({"served_in_flight": 1, "served_busy_ms": SERVED_POSTPONE_CAP_MS}, True),
     ],
 )
 def test_restart_only_when_idle(kw: dict[str, Any], idle: bool) -> None:
@@ -647,3 +672,179 @@ def test_cleanup_leftovers_never_raises(tmp_path: Path) -> None:
 
     mac = Installation(InstallKind.MACOS_APP, Method.AUTO, root=tmp_path / "missing" / "S.app")
     assert cleanup_leftovers(mac) >= 0
+
+
+def test_idle_quiet_period_is_long() -> None:
+    assert IDLE_QUIET_MS >= 10 * 60 * 1000
+
+
+def _win_prepared(tmp_path: Path) -> PreparedUpdate:
+    return PreparedUpdate(
+        manifest=parse_manifest(manifest_bytes(TAG, BODIES)),
+        installation=WIN_USER,
+        workdir=Path(r"C:\Users\u\AppData\Local\Temp\searchmob-update-x"),
+        file=Path(r"C:\Users\u\AppData\Local\Temp\searchmob-update-x") / MSI,
+    )
+
+
+def test_windows_helper_gives_up_if_the_app_is_still_running(tmp_path: Path) -> None:
+    script = windows_helper_script(42, _win_prepared(tmp_path), marker=tmp_path / "m.json")
+    lines = script.splitlines()
+    wait = lines.index("Wait-Process -Id 42 -Timeout 120")
+    install = next(i for i, line in enumerate(lines) if "Start-Process -FilePath $msiexec" in line)
+    # Between the wait and the install: bail out if this or any other copy is still running.
+    between = "\n".join(lines[wait:install])
+    assert "if (Get-Process -Id 42) {" in between and "exit 1" in between
+    assert "Where-Object { $_.Path -eq $exe }" in between
+    assert "Wait-Process -Timeout 120" in between
+    assert between.count("exit 1") == 2
+    # The download folder (and its install.log) is removed only after a successful install.
+    assert "$proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010" in script
+    assert "Start-Process -FilePath $exe -WindowStyle Minimized" in script
+    assert "-WindowStyle Minimized" not in windows_helper_script(
+        42, _win_prepared(tmp_path), background=False
+    )
+
+
+def test_windows_download_folder_must_be_in_the_profile(tmp_path: Path) -> None:
+    from searchmob_desktop.update_install import check_private_location
+
+    env = {"USERPROFILE": str(tmp_path / "u"), "LOCALAPPDATA": str(tmp_path / "u" / "L")}
+    check_private_location(
+        tmp_path / "u" / "L" / "Temp" / "x", WIN_USER, platform="win32", environ=env
+    )
+    with pytest.raises(UpdateInstallError):
+        check_private_location(tmp_path / "D" / "x", WIN_USER, platform="win32", environ=env)
+    with pytest.raises(UpdateInstallError):
+        check_private_location(tmp_path / "x", WIN_USER, platform="win32", environ={})
+    check_private_location(tmp_path / "x", WIN_USER, platform="linux", environ={})
+
+
+def test_apply_update_records_the_helper_until_it_finishes(tmp_path: Path) -> None:
+    marker = tmp_path / "m.json"
+    (tmp_path / "w").mkdir()
+    (tmp_path / "w" / MSI).write_bytes(b"x")
+
+    class Helper:
+        pid = os.getpid()  # alive for the test's duration
+
+    apply_update(
+        _prepared(WIN_USER, tmp_path), pid=7, popen=lambda *a, **k: Helper(), marker=marker
+    )
+    assert update_in_progress(marker)
+    assert marker.exists()
+
+
+def test_stale_update_markers_are_cleared(tmp_path: Path) -> None:
+    import json
+    import time
+
+    marker = tmp_path / "m.json"
+    assert not update_in_progress(marker)
+    marker.write_text(json.dumps({"pid": 5, "started": time.time()}))
+    assert update_in_progress(marker, pid_alive=lambda pid: True)
+    # A crashed helper (dead pid) or an old marker never locks the user out.
+    assert not update_in_progress(marker, pid_alive=lambda pid: False)
+    assert not marker.exists()
+    marker.write_text(json.dumps({"pid": 5, "started": time.time() - 3600}))
+    assert not update_in_progress(marker, pid_alive=lambda pid: True)
+    marker.write_text("not json")
+    assert not update_in_progress(marker, pid_alive=lambda pid: True)
+    assert not marker.exists()
+
+
+def test_marker_path_is_in_the_config_folder() -> None:
+    assert REAL_MARKER_PATH().name == "update-in-progress.json"
+
+
+def test_handoff_folder_is_visible_and_under_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import platformdirs
+
+    home = tmp_path / "home"
+    downloads = home / "Downloads"
+    downloads.mkdir(parents=True)
+    monkeypatch.setattr(platformdirs, "user_downloads_dir", lambda: str(downloads))
+    assert REAL_HANDOFF_PARENT(home) == downloads.resolve()
+    # A Downloads folder outside home (or missing) falls back to home itself, never /tmp.
+    monkeypatch.setattr(platformdirs, "user_downloads_dir", lambda: str(tmp_path / "elsewhere"))
+    assert REAL_HANDOFF_PARENT(home) == home.resolve()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_linux_packages_are_handed_off_from_a_visible_private_folder(
+    private_tmp: Path,
+) -> None:
+    key = new_key()
+    data = manifest_bytes(TAG, BODIES)
+    _serve(TAG, data, key.sign(data), BODIES)
+    deb = Installation(InstallKind.LINUX_DEB, Method.HANDOFF)
+    prepared = await _prepare(release_info(TAG, list(BODIES)), [key.public], deb)
+    try:
+        assert prepared.file.name == DEB
+        assert prepared.workdir.parent == update_install.handoff_parent()
+        assert prepared.workdir.name.startswith("SearchMob-update-")
+        assert not prepared.workdir.name.startswith(".")
+        if sys.platform != "win32":
+            assert (prepared.workdir.stat().st_mode & 0o777) == 0o700
+        assert private_tmp not in prepared.workdir.parents
+    finally:
+        prepared.discard()
+    assert not prepared.workdir.exists()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_cancelled_prepare_removes_the_partial_download(private_tmp: Path) -> None:
+    import asyncio
+
+    key = new_key()
+    data = manifest_bytes(TAG, BODIES)
+    respx.get(asset_url(TAG, "update-manifest.json")).respond(200, content=data)
+    respx.get(asset_url(TAG, "update-manifest.json.minisig")).respond(200, text=key.sign(data))
+    reached = asyncio.Event()
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        reached.set()
+        await asyncio.sleep(30)
+        return httpx.Response(200, content=BODIES[MSI])
+
+    respx.get(asset_url(TAG, MSI)).mock(side_effect=slow)
+    task = asyncio.create_task(_prepare(release_info(TAG, list(BODIES)), [key.public]))
+    await asyncio.wait_for(reached.wait(), 5)
+    assert any(private_tmp.iterdir())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert list(private_tmp.iterdir()) == []
+
+
+def test_failed_install_log_is_kept_and_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from searchmob_desktop.update_install import cleanup_leftovers, find_install_log
+
+    root = tmp_path / "t"
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    failed = root / "searchmob-update-failed"
+    failed.mkdir()
+    (failed / "install.log").write_text("MSI error 1603")
+    plain = root / "searchmob-update-plain"
+    plain.mkdir()
+    old = time.time() - 2 * 3600
+    for path in (failed, plain):
+        os.utime(path, (old, old))
+    cleanup_leftovers(WIN_USER)
+    assert failed.exists() and not plain.exists()
+    assert find_install_log(root) == failed / "install.log"
+    # Once the log is a week old it goes too.
+    week = time.time() - 8 * 24 * 3600
+    os.utime(failed / "install.log", (week, week))
+    os.utime(failed, (week, week))
+    cleanup_leftovers(WIN_USER)
+    assert not failed.exists()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 import time
 from dataclasses import replace
 from html import escape
@@ -116,6 +117,7 @@ from searchmob_desktop.update_install import (
     check_prepared,
     cleanup_leftovers,
     detect_installation,
+    find_install_log,
     is_idle,
     prepare_update,
     reconcile_attempt,
@@ -291,6 +293,11 @@ class MainWindow(QMainWindow):
         self._update_preparing = False
         self._prepared_update: PreparedUpdate | None = None
         self._restart_requested = False
+        self._prepare_worker: AsyncWorker[object] | None = None
+        # The version whose automatic install failed this session (banner shows the download link).
+        self._update_failed_here: str | None = None
+        # Monotonic ms since requests served to browsers started holding off a restart (LAN mode).
+        self._served_busy_since: int | None = None
         self._busy_ops = 0
         self._update_idle_timer = QTimer(self)
         self._update_idle_timer.setInterval(_UPDATE_IDLE_POLL_MS)
@@ -480,11 +487,18 @@ class MainWindow(QMainWindow):
         # Fold in the result of an install attempt made before the last restart: if this build is
         # still older than what it tried to install, that version is not retried automatically.
         reconciled = reconcile_attempt(prefs, self._current_version_code())
+        newly_failed = (
+            reconciled.update_failed_version
+            if reconciled.update_failed_version != prefs.update_failed_version
+            else ""
+        )
         if reconciled != prefs:
             with contextlib.suppress(OSError):
                 self._prefs_store.save(reconciled)
             prefs = reconciled
         self._surface_pending_update_from_prefs(prefs)
+        if newly_failed:
+            self._report_failed_install(newly_failed)
 
         # The window opens ready to type: an explicit focus, not just tab order, so the search
         # field is guaranteed the caret however the platform assigns initial focus.
@@ -873,6 +887,19 @@ class MainWindow(QMainWindow):
             return
         self._update_btn.setText(tr("Update"))
         self._update_btn.setEnabled(True)
+        # The failure note applies only while the banner is about that same version; a newer
+        # release found later gets the normal banner.
+        if self._update_failed_here is not None and (
+            self._pending_update is None or self._pending_update[0] == self._update_failed_here
+        ):
+            self._update_label.setText(
+                tr(
+                    "SearchMob {version} could not be installed automatically.",
+                    version=self._update_failed_here,
+                )
+            )
+            self._update_btn.setText(tr("Download"))
+            return
         if self._pending_update is not None:
             version, _url = self._pending_update
             self._update_label.setText(tr("SearchMob {version} is available.", version=version))
@@ -1043,14 +1070,33 @@ class MainWindow(QMainWindow):
         )
         worker.signals.failed.connect(
             lambda msg, i=interactive: self._on_prepare_done(
-                ("error", (msg, fallback_url)), interactive=i
+                ("cancelled", None) if msg == "cancelled" else ("error", (msg, fallback_url)),
+                interactive=i,
             )
         )
+        self._prepare_worker = worker
         worker.start(self._pool)
+
+    def cancel_background_work(self) -> None:
+        """Stop update work so the app can quit promptly (connected to aboutToQuit).
+
+        A running download is cancelled; its partial file and private folder are removed by
+        `prepare_update`'s cleanup as the cancellation unwinds.
+        """
+        self._update_idle_timer.stop()
+        recheck = getattr(self, "_update_recheck_timer", None)
+        if recheck is not None:
+            recheck.stop()
+        worker = self._prepare_worker
+        if worker is not None:
+            worker.cancel()
 
     def _on_prepare_done(self, payload: object, *, interactive: bool) -> None:
         self._update_preparing = False
+        self._prepare_worker = None
         self._busy_ops = max(0, self._busy_ops - 1)
+        if payload == ("cancelled", None):
+            return
         kind, value = payload if isinstance(payload, tuple) and len(payload) == 2 else ("", None)
         if kind == "ready" and isinstance(value, PreparedUpdate):
             self._on_update_ready(value, interactive=interactive)
@@ -1101,18 +1147,61 @@ class MainWindow(QMainWindow):
         )  # fmt: skip
 
     def _on_update_idle_tick(self) -> None:
+        # Settings can change while an update waits; an automatic install honours them on every
+        # tick. A Restart now the user asked for is not second-guessed.
+        if not self._restart_requested and self._drop_staged_update_if_disabled():
+            return
         self._try_apply_update(require_quiet=not self._restart_requested, interactive=False)
+
+    def _drop_staged_update_if_disabled(self) -> bool:
+        """Discard a staged update when update checks or automatic installs are now off."""
+        if self._prepared_update is None:
+            self._update_idle_timer.stop()
+            return False
+        prefs = self._prefs_store.load()
+        if prefs.update_check_enabled and prefs.update_auto_install:
+            return False
+        self._update_idle_timer.stop()
+        self._prepared_update.discard()
+        self._prepared_update = None
+        self._restart_requested = False
+        self._refresh_update_banner_text()
+        return True
+
+    def _on_update_settings_changed(self) -> None:
+        """The update switches changed in Settings: stop and discard a staged automatic update."""
+        if self._drop_staged_update_if_disabled():
+            return
+        prefs = self._prefs_store.load()
+        if not (prefs.update_check_enabled and prefs.update_auto_install):
+            worker = self._prepare_worker
+            if worker is not None and not self._restart_requested:
+                worker.cancel()
+
+    def _window_in_use(self) -> bool:
+        """The window is on screen, not minimized, and has focus: someone may be using it."""
+        return self.isVisible() and not self.isMinimized() and self.isActiveWindow()
 
     def _update_is_idle(self, *, require_quiet: bool) -> bool:
         from PySide6.QtWidgets import QApplication
 
         now_ms = int(time.monotonic() * 1000)
+        served = served_activity.in_flight()
+        if served > 0:
+            if self._served_busy_since is None:
+                self._served_busy_since = now_ms
+            served_busy_ms = now_ms - self._served_busy_since
+        else:
+            self._served_busy_since = None
+            served_busy_ms = 0
         return is_idle(
             busy_ops=self._busy_ops,
-            served_in_flight=served_activity.in_flight(),
+            served_in_flight=served,
+            served_busy_ms=served_busy_ms,
             modal_open=QApplication.activeModalWidget() is not None,
             ms_since_input=now_ms - self._last_input_ms,
             require_quiet=require_quiet,
+            window_in_use=self._window_in_use(),
         )
 
     def _try_apply_update(self, *, require_quiet: bool, interactive: bool) -> None:
@@ -1133,11 +1222,21 @@ class MainWindow(QMainWindow):
             self._prefs_store.save(replace(prefs, update_attempted_version=version))
             self._apply_update(prepared)
         except (OSError, UpdateInstallError) as exc:
+            # Record the failure so this version is never applied automatically again; the banner
+            # offers the download instead.
             with contextlib.suppress(OSError):
-                self._prefs_store.save(replace(prefs, update_attempted_version=""))
+                self._prefs_store.save(
+                    replace(prefs, update_attempted_version="", update_failed_version=version)
+                )
             prepared.discard()
             self._prepared_update = None
+            self._restart_requested = False
+            self._update_failed_here = version
             self._refresh_update_banner_text()
+            self._update_banner.show()
+            if not interactive:
+                # Nobody asked for this restart: no dialog, no browser window, just the banner.
+                return
             QMessageBox.warning(
                 self,
                 tr("Update not installed"),
@@ -1148,9 +1247,25 @@ class MainWindow(QMainWindow):
             return
         self._quit_for_update()
 
+    def _report_failed_install(self, version: str) -> None:
+        """An install attempted before this start did not take: say so, with the log if any."""
+        self._update_failed_here = version
+        self._refresh_update_banner_text()
+        if self._pending_update is not None:
+            self._update_banner.show()
+        log = find_install_log() if sys.platform == "win32" else None
+        if log is not None:
+            self.statusBar().showMessage(
+                tr("The update to {version} did not install. Installer log: {path}",
+                   version=version, path=str(log))
+            )  # fmt: skip
+
     def _apply_update(self, prepared: PreparedUpdate) -> None:
-        """Start the detached installer helper. Separate so tests can stub it."""
-        apply_update(prepared)
+        """Start the detached installer helper. Separate so tests can stub it.
+
+        An automatic restart relaunches in the background so it never takes focus.
+        """
+        apply_update(prepared, background=not self._restart_requested)
 
     def _quit_for_update(self) -> None:
         from PySide6.QtWidgets import QApplication
@@ -1616,7 +1731,9 @@ class MainWindow(QMainWindow):
 
         dialog.themeChanged.connect(_on_theme_changed)
         dialog.rulesChanged.connect(_on_rules_changed)
+        dialog.updateSettingsChanged.connect(self._on_update_settings_changed)
         dialog.exec()
+        self._on_update_settings_changed()
 
         # The personalization toggle / export-import / reset may have changed in Settings; pick up
         # the new enabled state and reload the model (so a live toggle takes effect immediately).
@@ -1684,6 +1801,8 @@ class MainWindow(QMainWindow):
 
         # Real shutdown. Best-effort: stop the server thread so the process can exit cleanly. If
         # uvicorn is mid-request, the 2-second wait() in the controller's stop() is the upper bound.
+        # A background update download is cancelled so it cannot hold the process open.
+        self.cancel_background_work()
         try:
             self._server.stop()
         except Exception:

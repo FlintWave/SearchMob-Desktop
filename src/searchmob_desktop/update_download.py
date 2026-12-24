@@ -51,13 +51,13 @@ class UpdateDownloadError(Exception):
     """A download or integrity check failed. Carries a user-facing message."""
 
 
-def make_private_dir(parent: Path | None = None) -> Path:
+def make_private_dir(parent: Path | None = None, *, prefix: str = PRIVATE_DIR_PREFIX) -> Path:
     """Create a fresh, randomly named directory only this user can enter.
 
     `mkdtemp` already creates it 0700 on POSIX; the mode is re-checked so a directory other
     accounts could write to is never used.
     """
-    path = Path(tempfile.mkdtemp(prefix=PRIVATE_DIR_PREFIX, dir=parent))
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
     if sys.platform != "win32":
         os.chmod(path, 0o700)
         if path.stat().st_mode & 0o777 != 0o700:

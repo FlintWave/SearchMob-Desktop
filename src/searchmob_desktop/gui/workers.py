@@ -17,6 +17,8 @@ module-level set until its signal fires, so it cannot be collected mid-run.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import threading
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -67,13 +69,48 @@ class AsyncWorker[T](_BaseWorker):
     def __init__(self, coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> None:
         super().__init__()
         self._coro_factory = coro_factory
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._task: asyncio.Task[Any] | None = None
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Cancel the coroutine from any thread (for example when the app quits).
+
+        The coroutine sees `CancelledError` at its next await, so its cleanup (`finally`, `except
+        BaseException`) runs and the pool thread ends promptly; `failed` then fires with
+        "cancelled". Safe to call before the worker starts or after it finished.
+        """
+        with self._lock:
+            self._cancelled = True
+            loop, task = self._loop, self._task
+        if loop is not None and task is not None:
+            with contextlib.suppress(RuntimeError):  # the loop already closed
+                loop.call_soon_threadsafe(task.cancel)
+
+    async def _main(self) -> T:
+        task = asyncio.current_task()
+        with self._lock:
+            self._loop = asyncio.get_running_loop()
+            self._task = task
+            cancelled = self._cancelled
+        if cancelled:
+            raise asyncio.CancelledError
+        return await self._coro_factory()
 
     def run(self) -> None:
         try:
-            result: T = asyncio.run(self._coro_factory())
+            result: T = asyncio.run(self._main())
+        except asyncio.CancelledError:
+            self.signals.failed.emit("cancelled")
+            return
         except Exception as exc:
             self.signals.failed.emit(str(exc))
             return
+        finally:
+            with self._lock:
+                self._loop = None
+                self._task = None
         self.signals.finished.emit(result)
 
 

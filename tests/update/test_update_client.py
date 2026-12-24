@@ -37,6 +37,9 @@ def test_allowed_urls(url: str) -> None:
         "http://api.github.com/repos/x",
         "https://github.com.evil.example/x",
         "https://evilgithubusercontent.com/x",
+        # Other githubusercontent.com hosts serve user content (raw files, gists, avatars).
+        "https://raw.githubusercontent.com/someone/repo/main/SearchMob.msi",
+        "https://gist.githubusercontent.com/x",
         "https://example.com/x",
         "https://user:pw@github.com/x",
         "https://github.com:8443/x",

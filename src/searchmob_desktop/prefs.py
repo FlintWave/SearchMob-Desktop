@@ -109,8 +109,9 @@ class UserPreferences:
     pending_update_version: str = ""
     pending_update_url: str = ""
     # Install verified updates without asking where the system allows it (see update_install.py).
-    # Only matters while update_check_enabled is on.
-    update_auto_install: bool = True
+    # Only matters while update_check_enabled is on. Off by default until releases are built from
+    # the hash-locked dependency files (see openspec/changes/add-verified-auto-updates/design.md).
+    update_auto_install: bool = False
     # Version code of the newest signed manifest ever accepted. A manifest older than this is
     # refused even if it is newer than the running app (rollback protection).
     update_highest_seen_code: int = 0

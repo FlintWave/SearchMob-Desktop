@@ -78,10 +78,17 @@ MANIFEST_SIGNATURE_ASSET_NAME: Final = "update-manifest.json.minisig"
 # Fixed and generic on purpose: no version, OS, or install id. GitHub's API requires some UA.
 UPDATE_USER_AGENT: Final = "SearchMob-Desktop"
 
-# Hosts the updater may talk to. Release downloads redirect from github.com to an asset host
-# under githubusercontent.com.
-_ALLOWED_HOSTS: Final = frozenset({"api.github.com", "github.com"})
-_ALLOWED_HOST_SUFFIX: Final = ".githubusercontent.com"
+# Hosts the updater may talk to, exactly (no wildcard). Release downloads redirect from github.com
+# to release-assets.githubusercontent.com (seen 2026-12); objects.githubusercontent.com is the
+# asset host GitHub used before that and still serves some older links.
+_ALLOWED_HOSTS: Final = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+    }
+)
 _STRIPPED_HEADERS: Final = ("Referer", "Cookie", "X-Requested-With", "X-Forwarded-For")
 
 
@@ -99,9 +106,7 @@ def is_allowed_update_url(url: str) -> bool:
     if parts.scheme != "https" or port not in (None, 443) or parts.username or parts.password:
         return False
     host = (parts.hostname or "").lower()
-    return host in _ALLOWED_HOSTS or (
-        host.endswith(_ALLOWED_HOST_SUFFIX) and len(host) > len(_ALLOWED_HOST_SUFFIX)
-    )
+    return host in _ALLOWED_HOSTS
 
 
 async def _update_request_hook(request: httpx.Request) -> None:
