@@ -65,6 +65,7 @@ from searchmob_desktop.update import (
     VersionTag,
     check_if_due,
     fetch_latest,
+    make_update_client,
     reconcile_pending_update,
 )
 from searchmob_desktop.version import __version__
@@ -309,7 +310,7 @@ def _run_update_check_in_background(prefs_store: JsonPreferencesStore) -> None:
                     prefs,
                     _current_version_code(),
                     now_ms=now_ms,
-                    client_factory=lambda: make_privacy_client(4.0),
+                    client_factory=lambda: make_update_client(10.0),
                 )
             )
             reconciled = reconcile_pending_update(prefs, info, stamped=stamped)
@@ -349,7 +350,7 @@ def update_check() -> None:
     """
 
     async def _probe() -> UpdateInfo | None:
-        async with make_privacy_client(4.0) as client:
+        async with make_update_client(10.0) as client:
             return await fetch_latest(client)
 
     info = asyncio.run(_probe())

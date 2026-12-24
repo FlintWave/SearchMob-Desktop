@@ -111,3 +111,47 @@ def test_with_update_check_stamped_returns_copy() -> None:
     assert original.last_update_check_ms == 0
     assert stamped.last_update_check_ms == 123
     assert stamped.theme == original.theme
+
+
+def test_updater_fields_default_safely() -> None:
+    prefs = UserPreferences()
+    assert prefs.update_check_enabled is True
+    assert prefs.update_auto_install is True
+    assert prefs.update_highest_seen_code == 0
+    assert prefs.update_attempted_version == ""
+    assert prefs.update_failed_version == ""
+
+
+def test_updater_fields_with_wrong_types_fall_back_to_defaults(tmp_path: Path) -> None:
+    """The updater makes security decisions from these; a hand-edited file must not confuse it."""
+    path = tmp_path / "prefs.json"
+    path.write_text(
+        json.dumps(
+            {
+                "update_check_enabled": "no",
+                "update_auto_install": 0,
+                "update_highest_seen_code": True,
+                "update_attempted_version": 26,
+                "update_failed_version": ["x"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = JsonPreferencesStore(path).load()
+    assert loaded.update_check_enabled is True
+    assert loaded.update_auto_install is True
+    assert loaded.update_highest_seen_code == 0
+    assert loaded.update_attempted_version == ""
+    assert loaded.update_failed_version == ""
+
+
+def test_updater_fields_round_trip(tmp_path: Path) -> None:
+    store = JsonPreferencesStore(tmp_path / "prefs.json")
+    prefs = UserPreferences(
+        update_auto_install=False,
+        update_highest_seen_code=261201,
+        update_attempted_version="26.12.01",
+        update_failed_version="26.11.03",
+    )
+    store.save(prefs)
+    assert store.load() == prefs

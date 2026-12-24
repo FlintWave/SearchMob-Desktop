@@ -87,6 +87,7 @@ async def test_fetch_latest_returns_info_on_valid_response() -> None:
     assert info == UpdateInfo(
         latest_version=VersionTag(26, 5, 2),
         release_url="https://example.test/r/v26.05.02",
+        tag="v26.05.02",
     )
 
 
