@@ -31,8 +31,12 @@ BASE_URL = "https://github.com/FlintWave/SearchMob-Desktop/releases/download"
 
 @cache
 def signing_tool() -> ModuleType:
-    path = REPO_ROOT / "tools" / "update_signing.py"
-    spec = importlib.util.spec_from_file_location("_searchmob_update_signing", path)
+    return load_tool("update_signing")
+
+
+def load_tool(name: str) -> ModuleType:
+    path = REPO_ROOT / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_searchmob_{name}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
