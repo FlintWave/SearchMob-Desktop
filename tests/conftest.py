@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from searchmob_desktop import update_install
 from searchmob_desktop.engines import proxy
 from searchmob_desktop.i18n import set_request_locale
 
@@ -31,3 +32,13 @@ def _no_politeness_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setattr(proxy, "_POLITENESS_INTERVAL_SECONDS", 0.0)
     proxy._next_slot_by_host.clear()
+
+
+@pytest.fixture(autouse=True)
+def _updater_state_in_tmp(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the updater's in-progress marker and Linux hand-off folders out of the real home."""
+    root = tmp_path_factory.mktemp("updater-state")
+    monkeypatch.setattr(update_install, "update_marker_path", lambda: root / "marker.json")
+    monkeypatch.setattr(update_install, "handoff_parent", lambda home=None: root)

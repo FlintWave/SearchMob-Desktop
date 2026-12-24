@@ -112,7 +112,7 @@ follow_imports = "skip"
 [tool.briefcase]
 project_name = "SearchMob Desktop"
 bundle = "com.flintwave"
-version = "26.11.01"
+version = "26.11.02"
 url = "https://github.com/FlintWave/SearchMob-Desktop"
 author = "FlintWave"
 author_email = "flintwave@tuta.com"
@@ -142,6 +142,10 @@ universal_build = true
 min_os_version = "13.0"
 requires = [
     "std-nslog~=1.0.3",
+    # The universal2 bundle needs an x86_64 macOS wheel, and cryptography publishes none after
+    # 48.x. The [project] range above is wider (Dependabot widens it), which broke the v26.11.02
+    # macOS build; this keeps only the macOS bundle on 48.x without touching other platforms.
+    "cryptography<49",
 ]
 
 [tool.briefcase.app.searchmob_desktop.linux]
@@ -205,10 +209,11 @@ system_runtime_requires = [
 ]
 
 # Flatpak: the freedesktop runtime/SDK provide Python + the GUI stack. Built with flatpak-builder
-# (installed in CI). The runtime version tracks a current freedesktop release.
+# (installed in CI). 23.08 reached end of life; 25.08 is the current supported freedesktop
+# release. Keep in step with the `flatpak install` line in .github/workflows/release.yml.
 [tool.briefcase.app.searchmob_desktop.linux.flatpak]
 flatpak_runtime = "org.freedesktop.Platform"
-flatpak_runtime_version = "23.08"
+flatpak_runtime_version = "25.08"
 flatpak_sdk = "org.freedesktop.Sdk"
 
 [tool.briefcase.app.searchmob_desktop.windows]

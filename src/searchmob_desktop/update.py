@@ -3,9 +3,10 @@
 Mirrors the Android `UpdateChecker.kt` + `UpdateCheckCoordinator.kt` contract:
 once a day (default), ask `api.github.com` for the latest release tag, compare
 versionCodes (`YY*10000 + MM*100 + VV`), and surface an update if the published
-tag's code is strictly greater than the running app's. Routed through the
-existing privacy-proxy `httpx.AsyncClient` so the request carries no cookies
-and rotates the User-Agent like every other outbound call.
+tag's code is strictly greater than the running app's. Requests go through
+`make_update_client()`: a plain HTTPS client with a fixed generic User-Agent,
+no cookies, no environment proxies, and a hook that refuses any hop that is not
+HTTPS to a GitHub host. Nothing in a request identifies the user or the install.
 
 Fail-soft is non-negotiable: ANY transport error, HTTP error, JSON parse
 failure, or oversized response returns `None` instead of raising. Update
@@ -18,9 +19,11 @@ The check is opt-out (default on) and disclosed in `README.md` and
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -29,16 +32,22 @@ from searchmob_desktop.prefs import UserPreferences
 __all__ = [
     "DEFAULT_INTERVAL_MS",
     "LATEST_RELEASE_API_URL",
+    "MANIFEST_ASSET_NAME",
+    "MANIFEST_SIGNATURE_ASSET_NAME",
     "MAX_RESPONSE_BYTES",
     "RELEASES_PAGE_URL",
     "SHA256SUMS_ASSET_NAME",
+    "UPDATE_USER_AGENT",
+    "DisallowedUpdateURL",
     "ReleaseAsset",
     "UpdateInfo",
     "VersionTag",
     "asset_for_system",
     "check_if_due",
     "fetch_latest",
+    "is_allowed_update_url",
     "is_update_check_due",
+    "make_update_client",
     "reconcile_pending_update",
 ]
 
@@ -57,9 +66,80 @@ DEFAULT_INTERVAL_MS: Final = 24 * 3600 * 1000
 # the security audit codified on the Android side.
 MAX_RESPONSE_BYTES: Final = 64 * 1024
 
-# The integrity-anchor asset published alongside the installers (see the release workflow). The
-# updater verifies a downloaded installer's SHA-256 against the matching line in this file.
+# Published for people who verify downloads by hand, and read by app versions from before signed
+# manifests. Current builds do not trust it: it lives in the same release as the installers, so it
+# proves nothing about who published them.
 SHA256SUMS_ASSET_NAME: Final = "SHA256SUMS"
+
+# The signed manifest (see update_manifest.py) and its minisign signature.
+MANIFEST_ASSET_NAME: Final = "update-manifest.json"
+MANIFEST_SIGNATURE_ASSET_NAME: Final = "update-manifest.json.minisig"
+
+# Fixed and generic on purpose: no version, OS, or install id. GitHub's API requires some UA.
+UPDATE_USER_AGENT: Final = "SearchMob-Desktop"
+
+# Hosts the updater may talk to, exactly (no wildcard). Release downloads redirect from github.com
+# to release-assets.githubusercontent.com (seen 2026-12); objects.githubusercontent.com is the
+# asset host GitHub used before that and still serves some older links.
+_ALLOWED_HOSTS: Final = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+    }
+)
+_STRIPPED_HEADERS: Final = ("Referer", "Cookie", "X-Requested-With", "X-Forwarded-For")
+
+
+class DisallowedUpdateURL(httpx.TransportError):
+    """An update request (or a redirect hop) pointed somewhere other than HTTPS on GitHub."""
+
+
+def is_allowed_update_url(url: str) -> bool:
+    """True for `https://` URLs on GitHub's API, web, or release-asset hosts, on port 443."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or port not in (None, 443) or parts.username or parts.password:
+        return False
+    host = (parts.hostname or "").lower()
+    return host in _ALLOWED_HOSTS
+
+
+async def _update_request_hook(request: httpx.Request) -> None:
+    if not is_allowed_update_url(str(request.url)):
+        raise DisallowedUpdateURL(
+            "Refusing an update request that is not HTTPS to GitHub.", request=request
+        )
+    for header in _STRIPPED_HEADERS:
+        request.headers.pop(header, None)
+    request.headers["User-Agent"] = UPDATE_USER_AGENT
+
+
+def make_update_client(timeout: float = 10.0) -> httpx.AsyncClient:
+    """The HTTP client for the update check and update downloads.
+
+    No cookie jar, no environment proxies or SSLKEYLOGFILE (`trust_env=False`), a fixed generic
+    User-Agent, at most five redirects, and a request hook (run for every hop, redirects included)
+    that refuses anything but HTTPS to GitHub. `timeout` applies per network operation.
+    """
+    return httpx.AsyncClient(
+        cookies={},
+        follow_redirects=True,
+        max_redirects=5,
+        timeout=httpx.Timeout(timeout),
+        headers={"User-Agent": UPDATE_USER_AGENT},
+        event_hooks={"request": [_update_request_hook]},
+        trust_env=False,
+    )
+
+
+_VERSION_RE: Final = re.compile(
+    r"[vV]?(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:-[0-9A-Za-z.-]*)?", re.ASCII
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,23 +166,12 @@ class VersionTag:
     def parse(cls, tag: str) -> VersionTag | None:
         if not isinstance(tag, str):
             return None
-        cleaned = tag.strip()
-        if cleaned.startswith("v") or cleaned.startswith("V"):
-            cleaned = cleaned[1:]
-        # Strip any prerelease/build suffix that follows a `-` BEFORE splitting on `.`, so tags like
-        # `26.05.00-rc1` and `26.05.00-pre.1` both reduce to `26.05.00` cleanly.
-        if "-" in cleaned:
-            cleaned = cleaned.split("-", 1)[0]
-        parts = cleaned.split(".")
-        if len(parts) != 3:
+        # ASCII digits only (plain `\d` and `int()` also take other scripts' digits), the whole
+        # string must match, and any `-suffix` (`-rc1`, `-pre.1`) is ignored.
+        match = _VERSION_RE.fullmatch(tag.strip())
+        if match is None:
             return None
-        year_s, month_s, build_s = parts
-        try:
-            year, month, build = int(year_s), int(month_s), int(build_s)
-        except ValueError:
-            return None
-        if year < 0 or month < 0 or build < 0:
-            return None
+        year, month, build = (int(match.group(i)) for i in (1, 2, 3))
         return cls(year=year, month=month, build=build)
 
 
@@ -122,6 +191,8 @@ class UpdateInfo:
     latest_version: VersionTag
     release_url: str
     assets: tuple[ReleaseAsset, ...] = ()
+    # The release's exact `tag_name`, which the signed manifest must repeat.
+    tag: str = ""
 
     def is_newer_than(self, current_code: int) -> bool:
         return self.latest_version.to_version_code() > current_code
@@ -136,11 +207,22 @@ class UpdateInfo:
         return asset_for_system(self.assets, system)
 
     def checksums_asset(self) -> ReleaseAsset | None:
-        """The SHA256SUMS asset used to verify a downloaded installer's integrity, if published."""
+        """The SHA256SUMS asset, if published (kept for people verifying by hand)."""
+        return self.named_asset(SHA256SUMS_ASSET_NAME)
+
+    def named_asset(self, name: str) -> ReleaseAsset | None:
         for asset in self.assets:
-            if asset.name == SHA256SUMS_ASSET_NAME:
+            if asset.name == name:
                 return asset
         return None
+
+    def manifest_assets(self) -> tuple[ReleaseAsset, ReleaseAsset] | None:
+        """The signed manifest and its signature, or None when the release lacks either."""
+        manifest = self.named_asset(MANIFEST_ASSET_NAME)
+        signature = self.named_asset(MANIFEST_SIGNATURE_ASSET_NAME)
+        if manifest is None or signature is None:
+            return None
+        return manifest, signature
 
 
 def asset_for_system(assets: tuple[ReleaseAsset, ...], system: str) -> ReleaseAsset | None:
@@ -195,6 +277,9 @@ async def fetch_latest(
     html_url = payload.get("html_url")
     if not isinstance(tag, str):
         return None
+    # /releases/latest never returns these, but never offer one if it somehow does.
+    if payload.get("draft") is True or payload.get("prerelease") is True:
+        return None
     version = VersionTag.parse(tag)
     if version is None:
         return None
@@ -203,6 +288,7 @@ async def fetch_latest(
         latest_version=version,
         release_url=release_url,
         assets=_parse_assets(payload.get("assets")),
+        tag=tag,
     )
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import os
 
-from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QRectF, QSize, QTimer, Qt
+from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
@@ -121,10 +121,7 @@ class WaveOverlay(QWidget):
 
     @staticmethod
     def _reset_path(path: QPainterPath) -> None:
-        try:
-            path.clear()
-        except AttributeError:
-            path.__init__()
+        path.clear()
 
     def _elapsed_seconds(self) -> float:
         if self._mode in ("run", "stop") and self._run_timer.isValid():
@@ -185,9 +182,7 @@ class WaveOverlay(QWidget):
             path.moveTo(0.0, float(height))
             for px in range(int(fill_x) + 1):
                 x = float(px)
-                phase = (_TWO_PI * frequency * (x / float(width))) + (
-                    wave_time * speed * _TWO_PI
-                )
+                phase = (_TWO_PI * frequency * (x / float(width))) + (wave_time * speed * _TWO_PI)
                 y = (height * 0.5) + (amplitude * height * 0.5 * math.sin(phase))
                 path.lineTo(x, y)
                 if px == 0:

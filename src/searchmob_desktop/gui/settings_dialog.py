@@ -54,7 +54,6 @@ from searchmob_desktop.data.personalization_store import (
     save_personalization,
 )
 from searchmob_desktop.data.ranking_store import load_ranking_rules, save_ranking_rules
-from searchmob_desktop.engines import make_privacy_client
 from searchmob_desktop.engines.local_llm import LlmBackend, detect_backends
 from searchmob_desktop.engines.rank import (
     RankingRules,
@@ -86,6 +85,7 @@ from searchmob_desktop.update import (
     UpdateInfo,
     VersionTag,
     fetch_latest,
+    make_update_client,
     reconcile_pending_update,
 )
 from searchmob_desktop.version import __version__
@@ -154,6 +154,8 @@ class SettingsDialog(QDialog):
     themeChanged = Signal(str)
     historyCleared = Signal()
     rulesChanged = Signal()
+    # The update check or automatic-install switch changed (a staged update may need dropping).
+    updateSettingsChanged = Signal()
 
     def __init__(
         self,
@@ -1259,20 +1261,45 @@ class SettingsDialog(QDialog):
         cb.setChecked(self._prefs.update_check_enabled)
         sub = QLabel(
             tr(
-                "On by default. Checks GitHub about once a day for a newer release, through "
-                "the privacy proxy. This is the only outbound traffic that is not a search. "
-                "Turn it off to disable it."
+                "On by default. Checks GitHub about once a day for a newer release: a plain "
+                "HTTPS request with a generic User-Agent and no identifiers. This is the only "
+                "outbound traffic that is not a search. Turn it off to disable it."
             )
         )
         sub.setWordWrap(True)
         sub.setProperty("role", "muted")
 
+        auto = QCheckBox(tr("Install updates automatically"))
+        auto.setChecked(self._prefs.update_auto_install)
+        auto.setEnabled(self._prefs.update_check_enabled)
+        auto_sub = QLabel(
+            tr(
+                "Off by default. Downloads a new release, checks its signature, and installs it "
+                "when SearchMob has been idle for a while and is not in front of you. Works for "
+                "the macOS app and the per-user Windows install. "
+                "Linux packages and per-machine Windows installs open in your system installer "
+                "instead; the Flatpak and source installs show the release page."
+            )
+        )
+        auto_sub.setWordWrap(True)
+        auto_sub.setProperty("role", "muted")
+
         def _on_toggled(checked: bool) -> None:
             self._save(replace(self._prefs, update_check_enabled=checked))
+            auto.setEnabled(checked)
+            self.updateSettingsChanged.emit()
+
+        def _on_auto_toggled(checked: bool) -> None:
+            self._save(replace(self._prefs, update_auto_install=checked))
+            self.updateSettingsChanged.emit()
 
         cb.toggled.connect(_on_toggled)
+        auto.toggled.connect(_on_auto_toggled)
         layout.addWidget(cb)
         layout.addWidget(sub)
+        layout.addWidget(auto)
+        layout.addWidget(auto_sub)
+        self._update_auto_checkbox = auto
 
         self._check_now_btn = QPushButton(tr("Check now"))
         self._check_now_btn.clicked.connect(self._on_check_now)
@@ -1286,7 +1313,7 @@ class SettingsDialog(QDialog):
         self._check_now_btn.setEnabled(False)
 
         async def _probe() -> UpdateInfo | None:
-            async with make_privacy_client(4.0) as client:
+            async with make_update_client(10.0) as client:
                 return await fetch_latest(client)
 
         worker: AsyncWorker[UpdateInfo | None] = AsyncWorker(_probe)

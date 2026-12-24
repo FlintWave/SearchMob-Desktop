@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -38,6 +40,37 @@ jobs:
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-sync1 \
             libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 libdbus-1-3
+
+      # The real minisign program, so the interop tests in tests/update/ run instead of skipping:
+      # it must verify our signatures and we must verify its (prehashed Ed25519) ones. Three
+      # sources: Ubuntu's package (whatever the runner image ships), the 0.12 release, and 2.0.1
+      # (SLH-DSA by default). The release tarballs are checked against SHA-256 values pinned here;
+      # the 0.12 one was also checked against its upstream minisign signature, the 2.0.1 one
+      # matches GitHub's digest.
+      - name: Install minisign from Ubuntu, 0.12 and 2.0.1 (update-signing interop tests)
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends minisign
+          minisign -v
+          dir="$RUNNER_TEMP/minisign"
+          mkdir -p "$dir"
+          paths=""
+          while read -r version sha; do
+            tarball="$dir/minisign-$version-linux.tar.gz"
+            curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+              -o "$tarball" \
+              "https://github.com/jedisct1/minisign/releases/download/$version/minisign-$version-linux.tar.gz"
+            echo "$sha  $tarball" | sha256sum --check --strict
+            mkdir -p "$dir/$version"
+            tar -xzf "$tarball" -C "$dir/$version" minisign-linux/x86_64/minisign
+            exe="$dir/$version/minisign-linux/x86_64/minisign"
+            "$exe" -v
+            paths="$paths${paths:+:}$exe"
+          done <<'PINS'
+          0.12 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+          2.0.1 a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d
+          PINS
+          echo "SEARCHMOB_MINISIGN=$paths" >> "$GITHUB_ENV"
 
       - name: Install (editable, all extras + briefcase)
         # Pull in the gui and storage extras too so mypy can see PySide6 + sqlcipher3 stubs;

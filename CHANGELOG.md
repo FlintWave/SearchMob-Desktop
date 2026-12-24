@@ -5,6 +5,29 @@ All notable changes to SearchMob Desktop are documented here. The version scheme
 
 ## [Unreleased]
 
+### Added
+- **Automatic, verified updates.** Each release now carries a signed update manifest (Ed25519,
+  minisign format). The app checks it against two compiled-in public keys, refuses downgrades,
+  replays, tag mismatches, oversized or altered downloads. The macOS app and the per-user Windows
+  install update with one click and a restart; Linux packages and per-machine Windows installs are
+  verified and opened in the system installer; Flatpak and source installs keep the release-page
+  link. New setting: "Install updates automatically" (off by default until releases are built
+  from hash-locked dependencies), which installs and restarts only while the app is idle and in the
+  background. A second copy of the app cannot start while an update installs, and quitting
+  cancels a running download.
+
+### Changed
+- The update check now uses a fixed generic User-Agent (`SearchMob-Desktop`) and accepts only HTTPS
+  to GitHub on every redirect, instead of the rotating browser User-Agent used for searches.
+
+### Fixed
+- Release builds: Briefcase is pinned and runs with `--no-input` (plus `--adhoc-sign` for deb and
+  rpm), the macOS bundle keeps a cryptography release that has x86_64 wheels, the workflow runs once
+  per tag instead of twice, and a tag that does not match the app version fails before building.
+  This is what left the v26.11.02 release without installers. Installers are now built from
+  hash-locked dependency files, Docker images are pinned by digest, the rpm is built on Fedora 44
+  (41 reached end of life) and the Flatpak on the freedesktop 25.08 runtime.
+
 ## 26.07.02 — 2026-07-11
 
 ### Added

@@ -92,6 +92,7 @@ from searchmob_desktop.i18n import (
     set_request_locale,
 )
 from searchmob_desktop.prefs import UserPreferences
+from searchmob_desktop.server import activity
 from searchmob_desktop.server.opensearch import build_descriptor
 from searchmob_desktop.server.templates import (
     FAVICON_SVG,
@@ -263,7 +264,15 @@ class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
                 ):
                     return PlainTextResponse("Forbidden", status_code=403)
 
-        response = await call_next(request)
+        # Count served searches so the updater never restarts the app in the middle of one.
+        counted = request.url.path in self._GATED_PATHS
+        if counted:
+            activity.begin()
+        try:
+            response = await call_next(request)
+        finally:
+            if counted:
+                activity.end()
         response.headers.setdefault("Referrer-Policy", "same-origin")
         response.headers.setdefault("Content-Security-Policy", _CSP)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")

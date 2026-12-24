@@ -68,7 +68,8 @@ class AboutDialog(QDialog):
                 tr("No device identifiers."),
                 tr(
                     "No background phone-home: the app makes no outbound calls except searches "
-                    "and the optional update check, both routed through the privacy proxy."
+                    "(through the privacy proxy) and the optional update check, a plain request "
+                    "to GitHub with a generic User-Agent and no identifiers."
                 ),
             ),
         )

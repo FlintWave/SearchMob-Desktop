@@ -108,6 +108,17 @@ class UserPreferences:
     # a version string and the release URL. Set/cleared via update.reconcile_pending_update.
     pending_update_version: str = ""
     pending_update_url: str = ""
+    # Install verified updates without asking where the system allows it (see update_install.py).
+    # Only matters while update_check_enabled is on. Off by default until releases are built from
+    # the hash-locked dependency files (see openspec/changes/add-verified-auto-updates/design.md).
+    update_auto_install: bool = False
+    # Version code of the newest signed manifest ever accepted. A manifest older than this is
+    # refused even if it is newer than the running app (rollback protection).
+    update_highest_seen_code: int = 0
+    # Version the app last quit to install, and a version whose automatic install did not take
+    # (the app came back older). A failed version is not installed automatically again.
+    update_attempted_version: str = ""
+    update_failed_version: str = ""
     # Set once the first-run setup wizard has been completed or skipped, so it never reappears.
     onboarding_completed: bool = False
     # The onboarding revision the user last saw. The wizard re-appears once after an update that
@@ -186,5 +197,21 @@ def _from_dict(data: dict[str, Any]) -> UserPreferences:
                     str(item).strip().lower() for item in value if str(item).strip()
                 )
             continue
+        if key in _TYPED_UPDATE_FIELDS:
+            # The updater makes security decisions from these; a hand-edited file with the wrong
+            # type falls back to the default instead of reaching that code.
+            expected = _TYPED_UPDATE_FIELDS[key]
+            if type(value) is expected:
+                filtered[key] = value
+            continue
         filtered[key] = value
     return UserPreferences(**filtered)
+
+
+_TYPED_UPDATE_FIELDS: dict[str, type] = {
+    "update_check_enabled": bool,
+    "update_auto_install": bool,
+    "update_highest_seen_code": int,
+    "update_attempted_version": str,
+    "update_failed_version": str,
+}
