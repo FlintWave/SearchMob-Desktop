@@ -88,7 +88,8 @@ SHALL be deleted.
 
 ### Requirement: Automatic install where the system allows it
 
-When "Install updates automatically" is on (default on), the system SHALL download, verify and
+When "Install updates automatically" is on (default off until releases are built from the
+hash-locked dependency files), the system SHALL download, verify and
 install updates without asking where the running copy can be replaced with the user's own rights:
 a per-user Windows MSI install, and a macOS app bundle in a writable folder that is not translocated
 or on a disk image.
@@ -103,6 +104,41 @@ or on a disk image.
 
 - **WHEN** a verified update is staged on a per-user Windows install and the app is idle
 - **THEN** the app quits, the MSI installs silently, and the app starts again
+
+#### Scenario: Switched off while an update waits
+
+- **WHEN** an update is staged and the owner turns off update checks or automatic installs
+- **THEN** the staged files are deleted and the app does not restart for it
+
+#### Scenario: App still running when the helper gives up
+
+- **WHEN** the Windows helper has waited two minutes and a copy of SearchMob is still running
+- **THEN** it installs nothing and does not relaunch
+
+### Requirement: One copy at a time
+
+The GUI SHALL hold a single-instance lock and SHALL refuse to start while an update helper is
+installing. A lock or marker left by a crashed process SHALL be treated as stale.
+
+#### Scenario: Started during an install
+
+- **WHEN** SearchMob is started while the helper is installing an update
+- **THEN** it says an update is being installed and exits
+
+#### Scenario: After a crash
+
+- **WHEN** SearchMob crashed and left its lock file behind
+- **THEN** the next start succeeds
+
+### Requirement: Quitting is never held up by a download
+
+Quitting SHALL cancel a background update download and delete its partial file, so the process
+exits promptly.
+
+#### Scenario: Quit mid-download
+
+- **WHEN** the owner quits while an update is downloading
+- **THEN** the app exits within seconds and no partial download is left behind
 
 ### Requirement: Fallback where the system cannot update itself
 
@@ -119,21 +155,39 @@ page. The app SHALL never run anything with elevated rights itself.
 #### Scenario: Debian package
 
 - **WHEN** the app was installed from the `.deb` and the owner clicks Update
-- **THEN** the verified `.deb` is opened in the system's software installer
+- **THEN** the verified `.deb` is saved in a private folder under the owner's Downloads folder (not
+  /tmp) and opened in the system's software installer
 
 ### Requirement: Restart only when idle
 
-The system SHALL apply a staged update and restart only when no search is running in the window or
-being served to a browser, no AI answer is streaming, no dialog is open, and there has been no
-input for two minutes. An explicit "Restart now" SHALL skip only the input quiet period. If the app
-starts again on an older version than the one it tried to install, the system SHALL stop
-installing that version automatically and offer the release page instead.
+The system SHALL restart for a staged update only when no work is running in the window or being
+served to a browser (served requests hold it off for at most 30 minutes), no dialog is open, there
+has been no input for ten minutes, and the window is hidden, minimized or inactive. An automatic
+relaunch SHALL NOT take focus. "Restart now" SHALL skip the quiet period and the window rule.
 
 #### Scenario: Search in progress
 
 - **WHEN** an update is staged while a search is running
 - **THEN** the app does not restart until the search has finished and the other idle conditions
   hold
+
+#### Scenario: Window in use
+
+- **WHEN** an update is staged and the window is open and active
+- **THEN** the app does not restart automatically
+
+### Requirement: Failed installs fall back to the link
+
+If the app starts again on an older version than the one it tried to install, or the installer
+cannot be started, the system SHALL stop installing that version automatically and offer the
+release page instead. After an automatic attempt it SHALL only update the banner, with no dialog
+and no browser window.
+
+#### Scenario: Installer cannot start on a timer tick
+
+- **WHEN** starting the install helper fails during an automatic restart
+- **THEN** the version is recorded as failed, the banner offers the download, and no dialog or
+  browser window opens
 
 #### Scenario: Failed install does not loop
 

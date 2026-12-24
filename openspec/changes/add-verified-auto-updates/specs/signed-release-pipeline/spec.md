@@ -22,15 +22,47 @@ single step. Packaging SHALL run non-interactively so a prompt cannot abort a le
 - **WHEN** the macOS build fails
 - **THEN** no release is created or changed
 
+### Requirement: Installers built from hash-locked dependencies
+
+Every installer listed in the signed manifest SHALL be built from hash-locked files only: pip and
+Briefcase from a hashed lock, the app's runtime closure from a per-target hashed lock installed
+with `--no-index` from a hash-checked wheelhouse, and Docker base images pinned by digest. The build
+SHALL NOT use a pip cache.
+
+#### Scenario: PyPI serves a different file
+
+- **WHEN** PyPI serves a file whose hash is not in the lock
+- **THEN** the download fails and no installer is built
+
+### Requirement: Release controls checked before building
+
+Before building, a job without an environment SHALL fail when `UPDATE_SIGNING_KEY` is visible to it
+(a repository or organization secret), when the `release` environment lacks required reviewers or
+a deployment policy limited to `v*` tags, or when no active tag ruleset restricts creating,
+updating and deleting `v*` tags.
+
+#### Scenario: Key stored as a repository secret
+
+- **WHEN** `UPDATE_SIGNING_KEY` is set as a repository secret
+- **THEN** the release fails before building
+
 ### Requirement: Manifest written without secrets
 
-A job with no secrets SHALL write `update-manifest.json` listing every published installer's name,
-size and SHA-256, together with the app id, version and tag.
+A job with no secrets SHALL write `update-manifest.json` listing exactly one `.dmg`, `.msi`, `.deb`
+and `.rpm` with its published name, size and SHA-256, together with the app id, version and tag.
+Two assets that would be published under the same name SHALL fail the job. The signing step SHALL
+refuse a manifest that does not describe exactly the tag being released, and the publish step
+SHALL check every installer against the manifest before publishing.
 
 #### Scenario: Manifest lists every installer
 
 - **WHEN** the dmg, msi, deb and rpm legs succeed
 - **THEN** the manifest has one entry for each of them with its published name, size and SHA-256
+
+#### Scenario: Installer changed after signing
+
+- **WHEN** an installer's bytes differ from its manifest entry at publish time
+- **THEN** nothing is published
 
 ### Requirement: Isolated signing job
 

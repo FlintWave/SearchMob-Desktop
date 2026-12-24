@@ -101,12 +101,13 @@ code-signing that is still to come.)
 
 ### Updates
 
-Once a day the app asks GitHub whether a newer release exists (Settings > Updates, on by default).
-On macOS and with the per-user Windows install it then downloads the update, checks its signed
-manifest, and installs it the next time the app is idle; Restart now in the banner does it at
-once. Linux packages and per-machine Windows installs are verified and then opened in your system
-installer. The Flatpak and source installs show the release page. Turn off "Install updates
-automatically" to always be asked. Details are in [`SECURITY.md`](SECURITY.md#signed-updates).
+Once a day the app asks GitHub whether a newer release exists (Settings > Updates, on by default)
+and shows a banner when there is one. Update downloads it, checks its signed manifest, and
+installs it: on macOS and with the per-user Windows install after a restart (Restart now in the
+banner), for Linux packages and per-machine Windows installs in your system installer. The Flatpak
+and source installs show the release page. "Install updates automatically" (off for now) does the
+macOS and per-user Windows install by itself, restarting only when the app has been idle and in
+the background for a while. Details are in [`SECURITY.md`](SECURITY.md#signed-updates).
 
 ### Developers / source install
 

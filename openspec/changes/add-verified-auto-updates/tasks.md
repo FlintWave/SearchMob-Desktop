@@ -64,11 +64,37 @@ Built on branch `fix/verified-updates`.
       summary of commit and hashes before signing; `persist-credentials: false` everywhere.
 - [x] GUI tests dispose leftover windows (the suite segfaulted, also on main).
 
-## 6. Docs and verification
+## 6. Second review
+
+- [x] Hash-locked builds: `tools/lock_bundle.py`, `requirements/build-tools.txt`,
+      `requirements/bundle/<target>.txt`, hash-checked wheelhouse with `--no-index`, Docker images
+      by digest, Fedora 44, Flatpak runtime 25.08, no pip cache; Flatpak out of the manifest.
+- [x] `update_auto_install` defaults to off until a locked release is verified.
+- [x] `tools/release_checks.py`: version gate (moved out of the workflow) and release-controls
+      check (repository secret, environment reviewers and tag policy, tag ruleset).
+- [x] Idle tick: re-read prefs and drop a staged update when switched off; Settings stops the
+      timer; failure on a tick records the version and only changes the banner.
+- [x] Idle rule: ten-minute quiet period, window hidden, minimized or inactive, served requests
+      capped at 30 minutes; background relaunch without focus.
+- [x] Windows helper: `Wait-Process -Timeout 120`, wait on every copy of the exe, give up without
+      installing; private folder must be in the user's profile; install.log kept a week.
+- [x] Single-instance `QLockFile` plus update-in-progress marker, both stale-safe.
+- [x] Cancellable `AsyncWorker`; quitting cancels a download and removes the partial file.
+- [x] Linux hand-off from `~/Downloads/SearchMob-update-XXXX/`, cleaned up after a day.
+- [x] Exact update hosts (no `*.githubusercontent.com`); `dpkg-query` and `rpm` by absolute path.
+- [x] Sign checks the manifest first; `verify --dist` checks installer hashes; duplicate asset
+      names fail; separate main and backup key passwords.
+- [x] CI interop against minisign 0.11, 0.12 and 2.0.1 (pinned by SHA-256).
+- [x] `SECURITY.md`: required settings, no quarantine on the swapped bundle, App Management,
+      no manifest expiry, rc tags.
+
+## 7. Docs and verification
 
 - [x] `SECURITY.md`, `README.md`, `CHANGELOG.md` describe the signed updates and what stays manual.
 - [x] ruff, mypy, pytest green locally and in the "Lint and test" check.
 - [ ] Owner: create keys, environment, tag ruleset and environment secrets, paste public keys
       (see design "Owner steps").
-- [ ] Owner: push the local workflow commit after `gh auth refresh -h github.com -s workflow`.
+- [x] Workflow commits pushed (the token now has the workflow scope).
+- [ ] Owner: after the first locked release installs by hand on macOS and Windows, turn the
+      `update_auto_install` default on (design "Owner steps" 8).
 - [ ] Owner: try one real update on Windows and macOS before relying on it.
