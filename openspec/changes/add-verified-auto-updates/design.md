@@ -141,23 +141,37 @@ every tag run twice and let a hand-made release sit empty while builds ran):
 
 ## Owner steps
 
-1. Create the keys on a trusted machine, in a folder outside the repo:
+All of these are required before the first signed release.
+
+1. Create the keys on a trusted machine, in a private local folder:
    `python tools/update_signing.py keygen --out ~/searchmob-update-keys` (needs `cryptography`,
-   for example from the project's dev venv). It asks for a password, writes `main.key`,
-   `main.pub`, `backup.key`, `backup.pub` with owner-only permissions, and prints the two public
-   keys and the `gh secret set` command. Keep `backup.key` offline.
+   for example from the project's dev venv). The tool refuses this repository, any git work tree,
+   and folders that look synced (Dropbox, OneDrive, iCloud, Nextcloud, Syncthing and similar). It
+   asks for a password, writes `main.key`, `main.pub`, `backup.key`, `backup.pub` with owner-only
+   permissions, and prints the two public keys and the `gh secret set` commands. Keep `backup.key`
+   offline. If you make keys with the minisign program instead, minisign 2 needs `-G -E`
+   (Ed25519); its default SLH-DSA keys are refused.
 2. Create the `release` environment: Settings, Environments, New environment `release`, enable
-   "Required reviewers" and add yourself, and limit deployment branches and tags to `v*` tags.
-3. Add the secrets to that environment:
+   "Required reviewers" and add yourself, and under "Deployment branches and tags" allow only
+   tags matching `v*`. Both settings are mandatory: without them any workflow run could reach the
+   key.
+3. Add a tag ruleset (Settings, Rules, Rulesets, New tag ruleset) targeting `v*` that restricts
+   creation, update and deletion, with only yourself in the bypass list. Without it anyone with
+   write access could push a `v*` tag and request a signature.
+4. Add the secrets to that environment, never as repository secrets (a repository secret is
+   readable by every workflow job; an environment secret only by jobs in `release`):
    `gh secret set UPDATE_SIGNING_KEY --env release -R FlintWave/SearchMob-Desktop < main.key` and
    `gh secret set UPDATE_SIGNING_KEY_PASSWORD --env release -R FlintWave/SearchMob-Desktop`
-   (it prompts for the value).
-4. Paste the two printed public keys into `src/searchmob_desktop/update_keys.py`, replacing the
+   (it prompts for the value). Check with `gh secret list -R FlintWave/SearchMob-Desktop` that
+   neither name appears as a repository secret.
+5. Paste the two printed public keys into `src/searchmob_desktop/update_keys.py`, replacing the
    placeholders, and merge that before tagging the next release.
-5. Bump `src/searchmob_desktop/version.py` and `[tool.briefcase] version` in `pyproject.toml` to
-   the new version (the `version` job refuses a tag that does not match them), then tag the next
-   release (for example `v26.12.01`). v26.11.02 cannot be rebuilt: its tag points at a commit
-   whose version said 26.11.01. Approve the `sign` job when GitHub asks.
+6. Bump `src/searchmob_desktop/version.py` and `[tool.briefcase] version` in `pyproject.toml` to
+   the new version, merge to main, then tag that commit (for example `v26.12.01`). The `version`
+   job refuses a tag that does not match every version, whose YY.MM is more than a month from the
+   build date, or whose commit is not on main. v26.11.02 cannot be rebuilt: its tag points at a
+   commit whose version said 26.11.01. Before approving the `sign` job, compare the commit and the
+   asset hashes in the manifest job's summary with what you expect.
 
 ## Risks
 
@@ -165,6 +179,10 @@ every tag run twice and let a hand-made release sit empty while builds ran):
   detection, the command lines, and the helper scripts, and must be tried once on real machines
   with a test release (an `-rc` tag is never offered by the check, so test with a full release on a
   spare machine or by pointing a dev build at it).
+- Bundle dependencies (PySide6 and the rest of the app's requirements) are still resolved by
+  Briefcase from the version ranges in `pyproject.toml` at build time, not from a hashed lock.
+  Briefcase, the actions and the signing dependencies are pinned. A hashed lock for the bundle is
+  follow-up work.
 - `MSIINSTALLPERUSER` only applies to dual-purpose packages. Briefcase's MSI asks per-user or
   per-machine when `system_installer` is unset, which is the case here. If `msiexec` fails, the app
   comes back on the old version, the failure is recorded, and the banner falls back to the link.

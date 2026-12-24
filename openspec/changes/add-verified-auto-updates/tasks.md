@@ -52,9 +52,23 @@ Built on branch `fix/verified-updates`.
 - [x] Tests: keygen refuses a folder inside the repo, sign/verify round trip, encrypted key round
       trip, manifest writer output.
 
-## 5. Docs and verification
+## 5. Hardening after review
+
+- [x] Version and manifest regexes use fullmatch with ASCII digits.
+- [x] Whole-transfer deadlines for the manifest, signature and installer downloads.
+- [x] Refuse a prepared update whose files became symlinks or moved; remove stale download and
+      staging folders at startup.
+- [x] `keygen` refuses git work trees and synced folders; non-Ed25519 keys fail clearly.
+- [x] Test that `.netrc` credentials are never sent; interop tests against the real minisign.
+- [x] Release `version` job: every version place, date window, tagged commit on main; step
+      summary of commit and hashes before signing; `persist-credentials: false` everywhere.
+- [x] GUI tests dispose leftover windows (the suite segfaulted, also on main).
+
+## 6. Docs and verification
 
 - [x] `SECURITY.md`, `README.md`, `CHANGELOG.md` describe the signed updates and what stays manual.
 - [x] ruff, mypy, pytest green locally and in the "Lint and test" check.
-- [ ] Owner: create keys, environment and secrets, paste public keys (see design "Owner steps").
+- [ ] Owner: create keys, environment, tag ruleset and environment secrets, paste public keys
+      (see design "Owner steps").
+- [ ] Owner: push the local workflow commit after `gh auth refresh -h github.com -s workflow`.
 - [ ] Owner: try one real update on Windows and macOS before relying on it.

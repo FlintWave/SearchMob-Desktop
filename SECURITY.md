@@ -34,10 +34,12 @@ interest:
 - The only outbound traffic is the searches you run, plus an optional once-a-day update check to
   GitHub that you can turn off in settings. The check is a plain HTTPS GET to `api.github.com`
   with the fixed User-Agent `SearchMob-Desktop`, no cookies, no identifiers and no telemetry. It
-  ignores proxy environment variables and refuses any redirect that is not HTTPS to GitHub.
+  ignores proxy environment variables and `.netrc`, and refuses any redirect that is not HTTPS to
+  GitHub.
 - Release installers are currently **unsigned** (ad-hoc signed on Windows/macOS), so they trigger
   SmartScreen / Gatekeeper warnings; Authenticode signing and Apple notarization are planned.
   Verify any download against the published `SHA256SUMS` before installing.
+- Third-party GitHub Actions are pinned by commit SHA.
 
 ## Signed updates
 
@@ -61,11 +63,13 @@ the app is idle. Linux `.deb` / `.rpm` and per-machine Windows installs are veri
 then opened in the system installer, which asks for the rights it needs; the app never elevates
 itself. The Flatpak and source installs only show the release page.
 
-The signing key never leaves the `release` GitHub environment, which needs the maintainer's
-approval for every run. To check a release by hand with the minisign tool:
+The signing key is an environment secret of the `release` GitHub environment (never a repository
+secret). That environment accepts only `v*` tags and needs the maintainer's approval for every run,
+`v*` tags can only be created by the maintainer, and only the signing step sees the key. A release
+is built only from a tag on `main` whose version matches the app. To check a release by hand with
+the minisign tool (these are Ed25519 signatures; with minisign 2, use an Ed25519 public key as below):
 
 ```bash
 minisign -Vm update-manifest.json -P <public key from update_keys.py>
 sha256sum --ignore-missing -c SHA256SUMS
 ```
-- Third-party GitHub Actions are pinned by commit SHA.
