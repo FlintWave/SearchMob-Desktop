@@ -121,10 +121,7 @@ class WaveOverlay(QWidget):
 
     @staticmethod
     def _reset_path(path: QPainterPath) -> None:
-        try:
-            path.clear()
-        except AttributeError:
-            path.__init__()
+        path.clear()
 
     def _elapsed_seconds(self) -> float:
         if self._mode in ("run", "stop") and self._run_timer.isValid():
