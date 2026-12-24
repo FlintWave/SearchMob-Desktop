@@ -6,6 +6,13 @@ name: release
 #
 # Jobs: version -> build (matrix) -> manifest -> sign (environment `release`) -> publish.
 #
+# - Every signed installer is built from hash-locked files only: pip and Briefcase come from
+#   requirements/build-tools.txt and the app's runtime closure from requirements/bundle/<target>.txt,
+#   downloaded with `pip download --require-hashes` into a fresh wheelhouse that Briefcase installs
+#   from with `--no-index`. Docker base images are pinned by digest. Regenerate the locks with
+#   tools/lock_bundle.py. The Flatpak is the exception (flatpak-builder runs pip inside its own
+#   sandbox); it is published for manual installs but kept out of the signed manifest.
+#
 # - The installers themselves are still UNSIGNED (ad-hoc on Windows/macOS, no GPG on Linux).
 #   Authenticode / notarization are on the roadmap.
 # - What the in-app updater trusts is update-manifest.json (name, size, SHA-256 of every
@@ -14,6 +21,10 @@ name: release
 #   job needs a reviewer's approval, and only its signing step sees the secret.
 # - SHA256SUMS is still published for people who verify downloads by hand and for app versions
 #   from before signed manifests.
+#
+# A `-rc` tag runs the whole pipeline, signing included, and publishes a pre-release. The app
+# never installs it: it reads only the latest full release and refuses a manifest whose tag has a
+# suffix.
 #
 # The tag-only trigger is deliberate: the extra `release: published` trigger made every tag build
 # twice and let a hand-made release sit empty while (or after) its builds failed.
@@ -36,8 +47,13 @@ concurrency:
 
 jobs:
   version:
-    name: Check the tag, its version and its commit
+    name: Check the tag, its version, its commit and the release controls
     runs-on: ubuntu-latest
+    # No environment here, so `secrets.*` below sees only repository and organization secrets.
+    # actions: read lets GITHUB_TOKEN read the environment's protection rules.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout (full history, to check the tag commit is on main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,39 +69,24 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          python3 - <<'PY'
-          import datetime, os, re, sys, tomllib
-          tag = os.environ["TAG"]
-          m = re.fullmatch(r"v(\d{2})\.(\d{2})\.(\d{2})(-rc\.[0-9]+)?", tag, re.ASCII)
-          if not m:
-              sys.exit(f"::error::tag {tag!r} is not vYY.MM.VV or vYY.MM.VV-rc.N")
-          want = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
-          src = open("src/searchmob_desktop/version.py", encoding="utf-8").read()
-          found = re.findall(r'^__version__\s*=\s*"([^"]+)"', src, re.M)
-          with open("pyproject.toml", "rb") as fh:
-              py = tomllib.load(fh)
-          if py["project"].get("version") is not None or "version" not in py["project"].get("dynamic", []):
-              sys.exit("::error::[project] version must stay dynamic (read from version.py)")
-          versions = {"version.py": found[0] if len(found) == 1 else None,
-                      "[tool.briefcase] version": py["tool"]["briefcase"]["version"]}
-          for app in py["tool"]["briefcase"].get("app", {}).values():
-              if "version" in app:
-                  versions["[tool.briefcase.app] version"] = app["version"]
-          bad = {k: v for k, v in versions.items() if v != want}
-          if bad:
-              sys.exit(f"::error::tag {tag} does not match {bad}")
-          today = datetime.datetime.now(datetime.UTC).date()
-          months = (2000 + int(m.group(1))) * 12 + int(m.group(2))
-          now = today.year * 12 + today.month
-          if not 1 <= int(m.group(2)) <= 12 or abs(months - now) > 1:
-              sys.exit(f"::error::tag {tag} is not within a month of {today:%y.%m}")
-          print(f"tag {tag} matches every version and the date")
-          PY
+          python3 tools/release_checks.py version --tag "$TAG"
           git fetch --no-tags origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::the tagged commit $GITHUB_SHA is not on main"
             exit 1
           fi
+
+      # Fail unless the signing key is protected the way SECURITY.md requires: UPDATE_SIGNING_KEY
+      # is not a repository or organization secret (this job has no environment, so a non-empty
+      # value here would prove it is one; only the boolean reaches the step), the `release`
+      # environment has required reviewers and admits only v* tags, and an active tag ruleset
+      # protects v* tags. Bypass lists are not visible to GITHUB_TOKEN; check those by hand.
+      - name: Check the release controls
+        env:
+          KEY_IS_REPO_SECRET: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 tools/release_checks.py controls --repo "$REPO"
 
   build:
     name: Build ${{ matrix.label }}
@@ -99,24 +100,37 @@ jobs:
       # Flatpak leg is marked experimental (continue-on-error) until it has proven stable in CI.
       # --no-input makes any prompt an error instead of a hang or abort. Briefcase 0.4.7 asks for a
       # GPG identity for deb/rpm, which aborted both legs of v26.11.02; --adhoc-sign skips it.
+      # `lock` names the requirements/bundle/<lock>.txt the bundle is built from. Docker images
+      # are pinned by digest (the tag is kept for readability; Docker uses the digest). Fedora 41
+      # reached end of life; Fedora 44 ships Python 3.14, which its lock is resolved for.
       matrix:
         include:
           - os: macos-latest
             label: macos-dmg
             package_args: 'macOS --adhoc-sign --no-input'
             artifact_glob: 'dist/*.dmg'
+            lock: macos
           - os: windows-latest
             label: windows-msi
             package_args: 'windows --adhoc-sign --no-input'
             artifact_glob: 'dist/*.msi'
+            lock: windows
           - os: ubuntu-latest
             label: linux-deb
-            package_args: 'linux system -p deb --target ubuntu:24.04 --adhoc-sign --no-input'
+            package_args: >-
+              linux system -p deb
+              --target ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+              --adhoc-sign --no-input
             artifact_glob: 'dist/*.deb'
+            lock: ubuntu-24.04
           - os: ubuntu-latest
             label: linux-rpm
-            package_args: 'linux system -p rpm --target fedora:41 --adhoc-sign --no-input'
+            package_args: >-
+              linux system -p rpm
+              --target fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+              --adhoc-sign --no-input
             artifact_glob: 'dist/*.rpm'
+            lock: fedora-44
           - os: ubuntu-latest
             label: linux-flatpak
             package_args: 'linux flatpak --no-input'
@@ -130,19 +144,32 @@ jobs:
         with:
           persist-credentials: false
 
+      # No pip cache: a cache restored from another run could feed files into a signed build.
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-          cache: pip
 
-      # Briefcase is pinned: an unpinned upgrade (0.4.7's new Linux GPG prompt) broke a release.
-      - name: Install Briefcase and the project
+      # pip and Briefcase (pinned: an unpinned upgrade, 0.4.7's Linux GPG prompt, broke a release)
+      # with their own dependencies, all from a hash-locked file. The project itself is not
+      # installed here; Briefcase copies its sources into the bundle.
+      - name: Install hash-locked pip and Briefcase
         shell: bash
         run: |
-          python -m pip install --upgrade pip
-          pip install "briefcase==0.4.7"
-          pip install -e ".[gui]"
+          python -m pip install --disable-pip-version-check --no-cache-dir --require-hashes \
+            --only-binary :all: --no-deps -r requirements/build-tools.txt
+          python -m pip --version
+          python -c "import briefcase; print('briefcase', briefcase.__version__)"
+
+      # Briefcase's cache (support packages, tools, Docker mounts) lives in a fresh folder, and the
+      # wheelhouse inside it so the Linux Docker builds see it at /briefcase/wheelhouse.
+      - name: Download the locked runtime wheels (hash-checked)
+        if: matrix.lock
+        shell: bash
+        run: |
+          echo "BRIEFCASE_HOME=$RUNNER_TEMP/briefcase" >> "$GITHUB_ENV"
+          python tools/lock_bundle.py wheelhouse --target "${{ matrix.lock }}" \
+            --dest "$RUNNER_TEMP/briefcase/wheelhouse"
 
       # Flatpak needs flatpak-builder plus the freedesktop runtime/SDK on the runner.
       - name: Set up Flatpak toolchain
@@ -152,13 +179,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y flatpak flatpak-builder
           flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user -y flathub org.freedesktop.Platform//23.08 org.freedesktop.Sdk//23.08
+          flatpak install --user -y flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
 
       # --adhoc-sign produces a buildable-but-unsigned artifact on macOS/Windows; Linux ignores it.
+      # With a lock, pip may install only from the hash-checked wheelhouse (TOML literal strings,
+      # so Windows backslashes pass through unchanged).
       - name: Briefcase package
         shell: bash
+        env:
+          PACKAGE_ARGS: ${{ matrix.package_args }}
+          LOCK: ${{ matrix.lock }}
         run: |
-          briefcase package ${{ matrix.package_args }}
+          read -r -a args <<< "$PACKAGE_ARGS"
+          if [ -n "$LOCK" ]; then
+            wheelhouse="$RUNNER_TEMP/briefcase/wheelhouse"
+            args+=(-C "requirement_installer_args=['--no-index', '--find-links=$wheelhouse']")
+          fi
+          briefcase package "${args[@]}"
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -187,17 +224,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          # Flatten the matrix output (one subdir per matrix label) into dist/.
+          # Flatten the matrix output (one subdir per matrix label) into dist/. GitHub sanitizes
+          # characters outside [A-Za-z0-9._-] (spaces, '~', ...) to '.' in release asset names, so
+          # each file is staged under that name BEFORE hashing: the names in SHA256SUMS and the
+          # manifest are then the published names. Two files that would get the same name fail
+          # the job instead of one silently replacing the other.
           find artifacts -type f \
             \( -name '*.dmg' -o -name '*.msi' -o -name '*.deb' -o -name '*.rpm' -o -name '*.flatpak' \) \
-            -exec cp -v {} dist/ \;
-          # GitHub sanitizes characters outside [A-Za-z0-9._-] (spaces, '~', ...) to '.' in release
-          # asset names. Rename the staged files the same way BEFORE hashing so the names recorded
-          # in SHA256SUMS match the published asset names and `sha256sum -c` works for downloaders.
-          ( cd dist && for f in *; do
-              s=$(printf '%s' "$f" | sed 's/[^A-Za-z0-9._-]/./g')
-              if [ "$f" != "$s" ]; then mv -- "$f" "$s"; fi
-            done )
+            -print0 | sort -z | while IFS= read -r -d '' f; do
+              s=$(basename -- "$f" | sed 's/[^A-Za-z0-9._-]/./g')
+              if [ -e "dist/$s" ]; then
+                echo "::error::two release assets would both be named $s"; exit 1
+              fi
+              cp -v -- "$f" "dist/$s"
+            done
           # Require the four confident installers; the Flatpak leg is experimental and may be absent.
           for ext in dmg msi deb rpm; do
             if ! ls dist/*."$ext" >/dev/null 2>&1; then
@@ -209,6 +249,7 @@ jobs:
           cat dist/SHA256SUMS
 
       # Standard library only; no secrets in this job.
+      # The manifest lists exactly one .dmg, .msi, .deb and .rpm (the Flatpak is link-only).
       - name: Write update-manifest.json
         env:
           TAG: ${{ github.ref_name }}
@@ -280,8 +321,9 @@ jobs:
           name: release-manifest
           path: manifest
 
-      # The only step that sees the secrets. The tool reads them from its environment, prints only
-      # the key id, and writes nothing but the signature file.
+      # The only step that sees the secrets. The tool first checks the manifest describes exactly
+      # this tag (tag, version, app, one installer of each kind), then reads the key from its
+      # environment, prints only the key id, and writes nothing but the signature file.
       - name: Sign update-manifest.json
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -334,13 +376,14 @@ jobs:
           path: dist
 
       # Same verifier and compiled-in public keys as the app: a release the app could not verify
-      # (wrong key, placeholder keys, altered manifest) is never published.
-      - name: Verify the signed manifest with the app's public keys
+      # (wrong key, placeholder keys, altered manifest) is never published. --dist also checks
+      # every installer about to be published against its size and SHA-256 in the manifest.
+      - name: Verify the signed manifest and the installers
         env:
           TAG: ${{ github.ref_name }}
         run: |
           python tools/update_signing.py verify --file dist/update-manifest.json \
-            --signature dist/update-manifest.json.minisig --tag "$TAG"
+            --signature dist/update-manifest.json.minisig --tag "$TAG" --dist dist
 
       # Required installers were enforced above; fail_on_unmatched_files is false so a missing
       # (experimental) Flatpak does not block publishing the rest.
