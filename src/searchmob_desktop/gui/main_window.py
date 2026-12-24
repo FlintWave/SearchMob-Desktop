@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Callable
 from dataclasses import replace
 from html import escape
 from importlib.resources import as_file, files
@@ -168,12 +167,14 @@ class _InputWatcher(QObject):
     """App-wide event filter that records the time of the last keyboard / mouse input.
 
     The idle-only restart for a staged update waits until the user has not touched the app for a
-    while; this is how it knows. It never consumes events.
+    while; this is how it knows. It never consumes events. It keeps the time itself rather than
+    calling back into the window, so the two never form a Python reference cycle (a cycle would
+    leave the window to the cyclic garbage collector, which can free Qt objects at unsafe times).
     """
 
-    def __init__(self, on_input: Callable[[], None], parent: QObject | None = None) -> None:
+    def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._on_input = on_input
+        self.last_input_ms = int(time.monotonic() * 1000)
         from PySide6.QtWidgets import QApplication
 
         app = QApplication.instance()
@@ -182,7 +183,7 @@ class _InputWatcher(QObject):
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() in _INPUT_EVENTS:
-            self._on_input()
+            self.last_input_ms = int(time.monotonic() * 1000)
         return False
 
 
@@ -289,11 +290,10 @@ class MainWindow(QMainWindow):
         self._prepared_update: PreparedUpdate | None = None
         self._restart_requested = False
         self._busy_ops = 0
-        self._last_input_ms = int(time.monotonic() * 1000)
         self._update_idle_timer = QTimer(self)
         self._update_idle_timer.setInterval(_UPDATE_IDLE_POLL_MS)
         self._update_idle_timer.timeout.connect(self._on_update_idle_tick)
-        self._input_watcher = _InputWatcher(self._note_input, self)
+        self._input_watcher = _InputWatcher(self)
         self._update_banner = self._build_update_banner()
         outer.addWidget(self._update_banner)
 
@@ -842,8 +842,14 @@ class MainWindow(QMainWindow):
             self._install_info = detect_installation()
         return self._install_info
 
-    def _note_input(self) -> None:
-        self._last_input_ms = int(time.monotonic() * 1000)
+    @property
+    def _last_input_ms(self) -> int:
+        """Monotonic ms of the last keyboard / mouse input anywhere in the app."""
+        return self._input_watcher.last_input_ms
+
+    @_last_input_ms.setter
+    def _last_input_ms(self, value: int) -> None:
+        self._input_watcher.last_input_ms = value
 
     def _refresh_update_banner_text(self) -> None:
         if self._prepared_update is not None:

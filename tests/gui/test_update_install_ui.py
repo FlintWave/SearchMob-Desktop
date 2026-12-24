@@ -59,7 +59,11 @@ AUTO_MAC = Installation(InstallKind.MACOS_APP, Method.AUTO, root=Path("/Applicat
 
 def _recorder(window: MainWindow, monkeypatch: pytest.MonkeyPatch) -> list[object]:
     calls: list[object] = []
-    monkeypatch.setattr(window, "_start_prepare", lambda info, interactive: calls.append(info))
+    # Patch the class, not the instance: undoing an instance patch stores a bound method on the
+    # window, a reference cycle that leaves the window to the cyclic GC (unsafe for Qt objects).
+    monkeypatch.setattr(
+        MainWindow, "_start_prepare", lambda _self, info, interactive: calls.append(info)
+    )
     return calls
 
 
@@ -124,8 +128,8 @@ def _prepared(tmp_path: Path) -> PreparedUpdate:
 def _ready_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[MainWindow, list[str]]:
     window = _window(tmp_path)
     events: list[str] = []
-    monkeypatch.setattr(window, "_apply_update", lambda prepared: events.append("apply"))
-    monkeypatch.setattr(window, "_quit_for_update", lambda: events.append("quit"))
+    monkeypatch.setattr(MainWindow, "_apply_update", lambda _self, prepared: events.append("apply"))
+    monkeypatch.setattr(MainWindow, "_quit_for_update", lambda _self: events.append("quit"))
     window._on_update_ready(_prepared(tmp_path), interactive=False)
     return window, events
 
