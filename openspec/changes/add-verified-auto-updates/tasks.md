@@ -84,7 +84,7 @@ Built on branch `fix/verified-updates`.
 - [x] Exact update hosts (no `*.githubusercontent.com`); `dpkg-query` and `rpm` by absolute path.
 - [x] Sign checks the manifest first; `verify --dist` checks installer hashes; duplicate asset
       names fail; separate main and backup key passwords.
-- [x] CI interop against minisign 0.11, 0.12 and 2.0.1 (pinned by SHA-256).
+- [x] CI interop against Ubuntu's minisign plus the 0.12 and 2.0.1 releases (pinned by SHA-256).
 - [x] `SECURITY.md`: required settings, no quarantine on the swapped bundle, App Management,
       no manifest expiry, rc tags.
 
