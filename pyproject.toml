@@ -142,6 +142,10 @@ universal_build = true
 min_os_version = "13.0"
 requires = [
     "std-nslog~=1.0.3",
+    # The universal2 bundle needs an x86_64 macOS wheel, and cryptography publishes none after
+    # 48.x. The [project] range above is wider (Dependabot widens it), which broke the v26.11.02
+    # macOS build; this keeps only the macOS bundle on 48.x without touching other platforms.
+    "cryptography<49",
 ]
 
 [tool.briefcase.app.searchmob_desktop.linux]
