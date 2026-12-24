@@ -36,33 +36,56 @@ concurrency:
 
 jobs:
   version:
-    name: Check the tag matches the app version
+    name: Check the tag, its version and its commit
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout (full history, to check the tag commit is on main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      # v26.11.02 was tagged while pyproject still said 26.11.01; fail before building instead.
-      - name: Compare tag, version.py and [tool.briefcase] version
+      # Fail before building unless: the tag is vYY.MM.VV (optionally -rc.N); it equals the
+      # version in every place it is defined (version.py, [tool.briefcase] version; [project]
+      # version is dynamic and read from version.py); YY.MM is within a month of today; and the
+      # tagged commit is on main. v26.11.02 was tagged while pyproject still said 26.11.01.
+      - name: Compare tag, versions, date and branch
         env:
           TAG: ${{ github.ref_name }}
         run: |
           python3 - <<'PY'
-          import os, re, sys, tomllib
+          import datetime, os, re, sys, tomllib
           tag = os.environ["TAG"]
-          m = re.fullmatch(r"v(\d{2}\.\d{2}\.\d{2})(-rc[.\w-]*)?", tag)
+          m = re.fullmatch(r"v(\d{2})\.(\d{2})\.(\d{2})(-rc\.[0-9]+)?", tag, re.ASCII)
           if not m:
               sys.exit(f"::error::tag {tag!r} is not vYY.MM.VV or vYY.MM.VV-rc.N")
+          want = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
           src = open("src/searchmob_desktop/version.py", encoding="utf-8").read()
-          app = re.search(r'__version__ = "([^"]+)"', src).group(1)
+          found = re.findall(r'^__version__\s*=\s*"([^"]+)"', src, re.M)
           with open("pyproject.toml", "rb") as fh:
-              bc = tomllib.load(fh)["tool"]["briefcase"]["version"]
-          if not (m.group(1) == app == bc):
-              sys.exit(f"::error::tag {m.group(1)} != version.py {app} or briefcase {bc}")
-          print(f"tag {tag} matches version {app}")
+              py = tomllib.load(fh)
+          if py["project"].get("version") is not None or "version" not in py["project"].get("dynamic", []):
+              sys.exit("::error::[project] version must stay dynamic (read from version.py)")
+          versions = {"version.py": found[0] if len(found) == 1 else None,
+                      "[tool.briefcase] version": py["tool"]["briefcase"]["version"]}
+          for app in py["tool"]["briefcase"].get("app", {}).values():
+              if "version" in app:
+                  versions["[tool.briefcase.app] version"] = app["version"]
+          bad = {k: v for k, v in versions.items() if v != want}
+          if bad:
+              sys.exit(f"::error::tag {tag} does not match {bad}")
+          today = datetime.datetime.now(datetime.UTC).date()
+          months = (2000 + int(m.group(1))) * 12 + int(m.group(2))
+          now = today.year * 12 + today.month
+          if not 1 <= int(m.group(2)) <= 12 or abs(months - now) > 1:
+              sys.exit(f"::error::tag {tag} is not within a month of {today:%y.%m}")
+          print(f"tag {tag} matches every version and the date")
           PY
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::the tagged commit $GITHUB_SHA is not on main"
+            exit 1
+          fi
 
   build:
     name: Build ${{ matrix.label }}
@@ -104,6 +127,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -191,6 +216,23 @@ jobs:
           python3 tools/update_signing.py manifest --dist dist --tag "$TAG" \
             --out dist/update-manifest.json
           cat dist/update-manifest.json
+
+      # What the reviewer approves in the sign job: the exact commit and the hash of every asset.
+      - name: Summarize what will be signed
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "## Release $TAG"
+            echo
+            echo "Commit: \`$GITHUB_SHA\`"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo
+            echo "update-manifest.json SHA-256: \`$(sha256sum dist/update-manifest.json | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload staged release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
