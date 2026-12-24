@@ -32,8 +32,40 @@ interest:
 
 - The app contains no telemetry and collects no analytics or device identifiers.
 - The only outbound traffic is the searches you run, plus an optional once-a-day update check to
-  GitHub that you can turn off in settings.
+  GitHub that you can turn off in settings. The check is a plain HTTPS GET to `api.github.com`
+  with the fixed User-Agent `SearchMob-Desktop`, no cookies, no identifiers and no telemetry. It
+  ignores proxy environment variables and refuses any redirect that is not HTTPS to GitHub.
 - Release installers are currently **unsigned** (ad-hoc signed on Windows/macOS), so they trigger
   SmartScreen / Gatekeeper warnings; Authenticode signing and Apple notarization are planned.
   Verify any download against the published `SHA256SUMS` before installing.
+
+## Signed updates
+
+Every release built by the current release workflow carries `update-manifest.json` (the version,
+plus the name, size and SHA-256 of every installer) and `update-manifest.json.minisig`, an
+Ed25519 signature in [minisign](https://jedisct1.github.io/minisign/) format. The app has two public keys compiled in
+(`src/searchmob_desktop/update_keys.py`, a main key and an offline backup) and installs an update
+only if all of these hold:
+
+- the signature verifies with one of those keys;
+- the manifest's version equals the release tag, is newer than the running version, and is not
+  older than the highest version the app has accepted before (no downgrades or replays);
+- the installer's size is within the cap and matches the manifest, and so does its SHA-256.
+
+Anything else is refused and the app shows the release page instead. Downloads go over HTTPS only,
+into a fresh private temporary folder (mode 0700) with no predictable file names.
+
+Installs that happen without asking: the macOS app (when its folder is writable and it is not
+running from a translocated or mounted location) and the per-user Windows install, each only while
+the app is idle. Linux `.deb` / `.rpm` and per-machine Windows installs are verified the same way,
+then opened in the system installer, which asks for the rights it needs; the app never elevates
+itself. The Flatpak and source installs only show the release page.
+
+The signing key never leaves the `release` GitHub environment, which needs the maintainer's
+approval for every run. To check a release by hand with the minisign tool:
+
+```bash
+minisign -Vm update-manifest.json -P <public key from update_keys.py>
+sha256sum --ignore-missing -c SHA256SUMS
+```
 - Third-party GitHub Actions are pinned by commit SHA.

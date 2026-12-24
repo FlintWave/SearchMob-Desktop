@@ -99,6 +99,15 @@ shasum -a 256 -c SHA256SUMS   # add --ignore-missing on coreutils' gsha256sum
 is intact. (This guards against corruption and tampering in transit; it is not a substitute for the
 code-signing that is still to come.)
 
+### Updates
+
+Once a day the app asks GitHub whether a newer release exists (Settings > Updates, on by default).
+On macOS and with the per-user Windows install it then downloads the update, checks its signed
+manifest, and installs it the next time the app is idle; Restart now in the banner does it at
+once. Linux packages and per-machine Windows installs are verified and then opened in your system
+installer. The Flatpak and source installs show the release page. Turn off "Install updates
+automatically" to always be asked. Details are in [`SECURITY.md`](SECURITY.md#signed-updates).
+
 ### Developers / source install
 
 ```bash
