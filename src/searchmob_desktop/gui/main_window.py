@@ -89,6 +89,7 @@ from searchmob_desktop.gui.server_controller import (
 )
 from searchmob_desktop.gui.settings_dialog import SettingsDialog
 from searchmob_desktop.gui.theme import DARK, active_theme, apply_theme
+from searchmob_desktop.gui.wave_overlay import WaveOverlay
 from searchmob_desktop.gui.workers import AsyncWorker
 from searchmob_desktop.i18n import N_, tr, trc, trn
 from searchmob_desktop.prefs import JsonPreferencesStore
@@ -101,7 +102,6 @@ from searchmob_desktop.update import (
 )
 from searchmob_desktop.update_download import default_download_dir, download_and_verify
 from searchmob_desktop.version import __version__
-from searchmob_desktop.gui.wave_overlay import WaveOverlay
 
 
 def app_icon() -> QIcon:
