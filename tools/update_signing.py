@@ -9,10 +9,13 @@ Subcommands:
   sign      Sign the manifest with the key in $UPDATE_SIGNING_KEY (CI signing job only).
   verify    Verify a signed manifest with the public keys compiled into the app (CI publish job).
 
-Keys and signatures use the minisign formats (https://jedisct1.github.io/minisign/), so
-`minisign -V -P <public key> -m update-manifest.json` also verifies a release by hand, and a key
-made with `minisign -G` works with `sign`. Secret keys are encrypted with scrypt as minisign does
-unless `--no-password` is given.
+Keys and signatures use the minisign Ed25519 formats (https://jedisct1.github.io/minisign/), so
+`minisign -V -P <public key> -m update-manifest.json` also verifies a release by hand. This tool
+makes Ed25519 keys and prehashed (`ED`) signatures itself and never calls the minisign program, so
+the result does not depend on its version. Minisign 2 makes SLH-DSA keys by default; a key made
+with it only works here if it was made with `minisign -G -E` (Ed25519), and any other key is
+refused with a clear error. Secret keys are encrypted with scrypt as minisign does unless
+`--no-password` is given.
 
 Only the standard library and `cryptography` are needed. Nothing here ever prints a secret key or
 password.
@@ -49,7 +52,7 @@ CKSUM_ALG = b"B2"
 # libsodium crypto_pwhash_scryptsalsa208sha256_{OPS,MEM}LIMIT_SENSITIVE, minisign's defaults.
 OPSLIMIT_SENSITIVE = 33554432
 MEMLIMIT_SENSITIVE = 1073741824
-_TAG_RE = re.compile(r"^v(\d{2})\.(\d{2})\.(\d{2})(-rc[.\w-]*)?$")
+_TAG_RE = re.compile(r"v(\d{2})\.(\d{2})\.(\d{2})(-rc[.A-Za-z0-9-]*)?", re.ASCII)
 
 
 class ToolError(Exception):
@@ -191,6 +194,51 @@ def _inside(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
 
 
+# Folder names of common sync clients. Keys in a synced folder are copied to someone's cloud.
+_SYNCED_NAMES = (
+    "dropbox",
+    "onedrive",
+    "google drive",
+    "googledrive",
+    "my drive",
+    "icloud drive",
+    "mobile documents",
+    "nextcloud",
+    "owncloud",
+    "seafile",
+    "pcloud",
+    "pcloud drive",
+    "box",
+    "box sync",
+    "megasync",
+    "syncthing",
+    "resilio sync",
+    "tresorit",
+    "proton drive",
+    "cloudstorage",
+)
+_SYNC_MARKERS = (".stfolder", ".dropbox", ".sync", ".nextcloudsync.log", ".owncloudsync.log")
+
+
+def unsafe_key_location(target: Path) -> str | None:
+    """Why `target` is a bad place for secret keys, or None if it looks fine.
+
+    Refuses this repository, any git work tree (a `.git` entry in the folder or a parent), and
+    folders inside common sync clients (by folder name or marker file).
+    """
+    if _inside(target, REPO_ROOT):
+        return f"inside the repository ({REPO_ROOT})"
+    for folder in (target, *target.parents):
+        if (folder / ".git").exists():
+            return f"inside a git work tree ({folder})"
+        lowered = folder.name.lower()
+        if lowered in _SYNCED_NAMES or lowered.startswith(("onedrive", "dropbox", "google drive")):
+            return f"inside what looks like a synced folder ({folder})"
+        if any((folder / marker).exists() for marker in _SYNC_MARKERS):
+            return f"inside what looks like a synced folder ({folder})"
+    return None
+
+
 def _write_new(path: Path, text: str, mode: int) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -206,8 +254,9 @@ def keygen(
 ) -> dict[str, str]:
     """Write main/backup keypairs into `out_dir` (outside the repo). Returns name -> public key."""
     target = out_dir.expanduser().resolve()
-    if _inside(target, REPO_ROOT):
-        raise ToolError(f"Refusing to write keys inside the repository ({REPO_ROOT}).")
+    reason = unsafe_key_location(target)
+    if reason is not None:
+        raise ToolError(f"Refusing to write keys {reason}. Pick a private local folder.")
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name != "nt":
         os.chmod(target, 0o700)
@@ -237,7 +286,7 @@ def keygen(
 
 
 def parse_tag(tag: str) -> str:
-    match = _TAG_RE.match(tag)
+    match = _TAG_RE.fullmatch(tag)
     if match is None:
         raise ToolError(f"Not a release tag: {tag!r} (expected vYY.MM.VV or vYY.MM.VV-rc.N).")
     return ".".join(match.group(i) for i in (1, 2, 3))
@@ -249,7 +298,7 @@ def build_manifest(dist: Path, tag: str) -> bytes:
     for path in sorted(dist.iterdir()):
         if not path.is_file() or path.suffix.lower() not in INSTALLER_SUFFIXES:
             continue
-        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", path.name):
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", path.name, re.ASCII):
             raise ToolError(f"Asset name is not sanitized: {path.name!r}")
         digest = hashlib.sha256()
         with path.open("rb") as fh:

@@ -40,9 +40,10 @@ MAX_ASSET_BYTES: Final = 512 * 1024 * 1024
 _MAX_ASSETS: Final = 32
 
 # Same character set the release workflow sanitizes asset names to; no leading dot, no separators.
-_ASSET_NAME_RE: Final = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$")
-_SHA256_RE: Final = re.compile(r"^[0-9a-f]{64}$")
-_PLAIN_TAG_RE: Final = re.compile(r"^v\d{2}\.\d{2}\.\d{2}$")
+# Always used with fullmatch (`$` alone would accept a trailing newline) and ASCII-only `\d`.
+_ASSET_NAME_RE: Final = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}", re.ASCII)
+_SHA256_RE: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_PLAIN_TAG_RE: Final = re.compile(r"v\d{2}\.\d{2}\.\d{2}", re.ASCII)
 
 
 class ManifestError(Exception):
@@ -88,12 +89,12 @@ def _parse_asset(raw: Any) -> ManifestAsset:
     if not isinstance(raw, dict):
         raise ManifestError("The update manifest has a malformed asset entry.")
     name, size, digest = raw.get("name"), raw.get("size"), raw.get("sha256")
-    if not isinstance(name, str) or not _ASSET_NAME_RE.match(name) or ".." in name:
+    if not isinstance(name, str) or not _ASSET_NAME_RE.fullmatch(name) or ".." in name:
         raise ManifestError("The update manifest names an asset unsafely.")
     # bool is an int subclass; refuse it explicitly.
     if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_ASSET_BYTES:
         raise ManifestError("The update manifest gives an asset an impossible size.")
-    if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
         raise ManifestError("The update manifest has a malformed checksum.")
     return ManifestAsset(name=name, size=size, sha256=digest)
 
@@ -113,7 +114,7 @@ def parse_manifest(data: bytes) -> UpdateManifest:
     if payload.get("app") != APP_ID:
         raise ManifestError("The update manifest is for a different app.")
     tag, version_s = payload.get("tag"), payload.get("version")
-    if not isinstance(tag, str) or not _PLAIN_TAG_RE.match(tag):
+    if not isinstance(tag, str) or not _PLAIN_TAG_RE.fullmatch(tag):
         raise ManifestError("The update manifest has a malformed tag.")
     if not isinstance(version_s, str):
         raise ManifestError("The update manifest has no version.")

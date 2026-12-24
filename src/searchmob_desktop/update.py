@@ -19,6 +19,7 @@ The check is opt-out (default on) and disclosed in `README.md` and
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Final
@@ -131,6 +132,11 @@ def make_update_client(timeout: float = 10.0) -> httpx.AsyncClient:
     )
 
 
+_VERSION_RE: Final = re.compile(
+    r"[vV]?(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:-[0-9A-Za-z.-]*)?", re.ASCII
+)
+
+
 @dataclass(frozen=True, slots=True)
 class VersionTag:
     """Parsed `YY.MM.VV` version tag.
@@ -155,23 +161,12 @@ class VersionTag:
     def parse(cls, tag: str) -> VersionTag | None:
         if not isinstance(tag, str):
             return None
-        cleaned = tag.strip()
-        if cleaned.startswith("v") or cleaned.startswith("V"):
-            cleaned = cleaned[1:]
-        # Strip any prerelease/build suffix that follows a `-` BEFORE splitting on `.`, so tags like
-        # `26.05.00-rc1` and `26.05.00-pre.1` both reduce to `26.05.00` cleanly.
-        if "-" in cleaned:
-            cleaned = cleaned.split("-", 1)[0]
-        parts = cleaned.split(".")
-        if len(parts) != 3:
+        # ASCII digits only (plain `\d` and `int()` also take other scripts' digits), the whole
+        # string must match, and any `-suffix` (`-rc1`, `-pre.1`) is ignored.
+        match = _VERSION_RE.fullmatch(tag.strip())
+        if match is None:
             return None
-        year_s, month_s, build_s = parts
-        try:
-            year, month, build = int(year_s), int(month_s), int(build_s)
-        except ValueError:
-            return None
-        if year < 0 or month < 0 or build < 0:
-            return None
+        year, month, build = (int(match.group(i)) for i in (1, 2, 3))
         return cls(year=year, month=month, build=build)
 
 

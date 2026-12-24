@@ -113,6 +113,8 @@ from searchmob_desktop.update_install import (
     UpdateInstallError,
     apply_update,
     auto_install_blocked,
+    check_prepared,
+    cleanup_leftovers,
     detect_installation,
     is_idle,
     prepare_update,
@@ -928,6 +930,8 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         if not self._update_check_started:
             self._update_check_started = True
+            # Remove download / staging folders an interrupted update left (an hour or older).
+            cleanup_leftovers(self._installation())
             QTimer.singleShot(0, self._start_update_check)
             # Keep re-checking while the window stays open so a release published AFTER launch is
             # still surfaced without a relaunch. The ~daily throttle in `check_if_due` means almost
@@ -1083,6 +1087,12 @@ class MainWindow(QMainWindow):
             return
         # Hand-off: the system installer asks for the rights it needs.
         self._refresh_update_banner_text()
+        try:
+            check_prepared(prepared)
+        except UpdateInstallError as exc:
+            prepared.discard()
+            QMessageBox.warning(self, tr("Update not installed"), str(exc))
+            return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(prepared.file))):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(prepared.file.parent)))
         self.statusBar().showMessage(

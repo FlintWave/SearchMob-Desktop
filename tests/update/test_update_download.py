@@ -18,6 +18,7 @@ from searchmob_desktop.update_download import (
     download_asset,
     fetch_small,
     make_private_dir,
+    remove_leftovers,
     remove_tree,
 )
 from searchmob_desktop.update_manifest import ManifestAsset
@@ -187,3 +188,39 @@ async def test_fetch_small_refuses_http_error() -> None:
     async with httpx.AsyncClient() as client:
         with pytest.raises(UpdateDownloadError):
             await fetch_small(client, URL, 10)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_overall_deadline_aborts_a_slow_download(tmp_path: Path) -> None:
+    import asyncio
+
+    async def _slow(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5)
+        return httpx.Response(200, content=BODY)
+
+    respx.get(URL).mock(side_effect=_slow)
+    dest = make_private_dir(tmp_path)
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(UpdateDownloadError, match="too long"):
+            await download_asset(client, URL, _entry(), dest, deadline_s=0.05)
+        with pytest.raises(UpdateDownloadError, match="too long"):
+            await fetch_small(client, URL, 10, deadline_s=0.05)
+    assert list(dest.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership")
+def test_remove_leftovers_only_removes_old_owned_updater_dirs(tmp_path: Path) -> None:
+    old = make_private_dir(tmp_path)
+    fresh = make_private_dir(tmp_path)
+    other = tmp_path / "unrelated-dir"
+    other.mkdir()
+    link = tmp_path / f"{PRIVATE_DIR_PREFIX}link"
+    link.symlink_to(other)
+    past = 1_000_000.0
+    os.utime(old, (past, past))
+    os.utime(other, (past, past))
+    removed = remove_leftovers([tmp_path], now=past + 7200)
+    assert removed == 1
+    assert not old.exists()
+    assert fresh.exists() and other.exists() and link.is_symlink()

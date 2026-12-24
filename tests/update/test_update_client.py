@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import httpx
 import pytest
 import respx
@@ -107,3 +109,19 @@ def test_client_ignores_environment_proxies(monkeypatch: pytest.MonkeyPatch) -> 
     client = make_update_client()
     assert client.trust_env is False
     assert isinstance(client, httpx.AsyncClient)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_netrc_credentials_are_never_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    netrc = tmp_path / ".netrc"
+    netrc.write_text("machine api.github.com login someone password secret-token\n")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("NETRC", str(netrc))
+    route = respx.get(LATEST_RELEASE_API_URL).respond(200, json={})
+    async with make_update_client() as client:
+        await client.get(LATEST_RELEASE_API_URL)
+    assert "Authorization" not in route.calls.last.request.headers

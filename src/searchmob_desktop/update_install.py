@@ -27,6 +27,7 @@ import base64
 import contextlib
 import os
 import plistlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,7 @@ from searchmob_desktop.update_download import (
     download_asset,
     fetch_small,
     make_private_dir,
+    remove_leftovers,
     remove_tree,
 )
 from searchmob_desktop.update_manifest import (
@@ -66,7 +68,9 @@ __all__ = [
     "UpdateInstallError",
     "apply_update",
     "auto_install_blocked",
+    "check_prepared",
     "choose_asset",
+    "cleanup_leftovers",
     "detect_installation",
     "is_idle",
     "macos_helper_command",
@@ -83,6 +87,8 @@ _HDIUTIL: Final = "/usr/bin/hdiutil"
 _DITTO: Final = "/usr/bin/ditto"
 _OPEN: Final = "/usr/bin/open"
 _SH: Final = "/bin/sh"
+# Prefix of the hidden staging folder made next to the macOS bundle.
+MACOS_STAGING_PREFIX: Final = ".searchmob-update-"
 
 
 class InstallKind(StrEnum):
@@ -396,7 +402,7 @@ def stage_macos_bundle(
             new_version = VersionTag.parse(str(new_info.get("CFBundleShortVersionString", "")))
             if new_version is None or new_version.to_version_code() != expected.to_version_code():
                 raise UpdateInstallError("The downloaded app's version does not match.")
-            staging_dir = Path(tempfile.mkdtemp(prefix=".searchmob-update-", dir=bundle.parent))
+            staging_dir = Path(tempfile.mkdtemp(prefix=MACOS_STAGING_PREFIX, dir=bundle.parent))
             target = staging_dir / bundle.name
             run(
                 [_DITTO, str(apps[0]), str(target)],
@@ -513,6 +519,39 @@ def windows_helper_command(
     ]
 
 
+def check_prepared(prepared: PreparedUpdate) -> None:
+    """Refuse a prepared update whose files were swapped for symlinks or something else since
+    they were verified. Raises `UpdateInstallError`."""
+
+    def _real(path: Path, *, directory: bool) -> bool:
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            return False
+        return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+
+    if not _real(prepared.workdir, directory=True) or not _real(prepared.file, directory=False):
+        raise UpdateInstallError("The downloaded update changed on disk; discarding it.")
+    if prepared.file.parent != prepared.workdir:
+        raise UpdateInstallError("The downloaded update is not where it was saved.")
+    if prepared.staged_app is not None and not _real(prepared.staged_app, directory=True):
+        raise UpdateInstallError("The staged update changed on disk; discarding it.")
+
+
+def cleanup_leftovers(installation: Installation) -> int:
+    """Remove stale download folders (and, on macOS, stale staging folders). Never raises."""
+    removed = 0
+    with contextlib.suppress(Exception):
+        removed += remove_leftovers()
+        if installation.kind is InstallKind.MACOS_APP and installation.root is not None:
+            removed += remove_leftovers(
+                [installation.root.parent], prefixes=(MACOS_STAGING_PREFIX,)
+            )
+    return removed
+
+
 def apply_update(
     prepared: PreparedUpdate,
     *,
@@ -527,6 +566,7 @@ def apply_update(
     inst = prepared.installation
     if inst.method is not Method.AUTO:
         raise UpdateInstallError("This installation cannot be updated automatically.")
+    check_prepared(prepared)
     my_pid = os.getpid() if pid is None else pid
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,

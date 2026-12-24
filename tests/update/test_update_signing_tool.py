@@ -180,3 +180,91 @@ def test_verify_fails_closed_while_keys_are_placeholders(tmp_path: Path) -> None
 def test_scrypt_params_match_libsodium_for_minisign_defaults() -> None:
     tool = signing_tool()
     assert tool._scrypt_params(tool.OPSLIMIT_SENSITIVE, tool.MEMLIMIT_SENSITIVE) == (1 << 20, 8, 1)
+
+
+@pytest.mark.parametrize("marker", [".git", ".stfolder", ".dropbox"])
+def test_keygen_refuses_git_work_trees_and_synced_folders(tmp_path: Path, marker: str) -> None:
+    tool = signing_tool()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / marker).mkdir()
+    with pytest.raises(tool.ToolError, match="Refusing"):
+        tool.keygen(project / "keys", None, **FAST)
+    assert not (project / "keys").exists()
+
+
+@pytest.mark.parametrize("name", ["Dropbox", "OneDrive - Contoso", "Nextcloud", "Google Drive"])
+def test_keygen_refuses_folders_named_like_sync_clients(tmp_path: Path, name: str) -> None:
+    tool = signing_tool()
+    with pytest.raises(tool.ToolError, match="synced folder"):
+        tool.keygen(tmp_path / name / "keys", None, **FAST)
+
+
+def test_non_ed25519_minisign_keys_are_refused_clearly() -> None:
+    import base64
+
+    tool = signing_tool()
+    # Shape of a secret key with another algorithm id (for example a minisign 2 SLH-DSA key).
+    blob = b"S2" + tool.KDF_NONE + tool.CKSUM_ALG + bytes(152)
+    text = "untrusted comment: x\n" + base64.b64encode(blob).decode() + "\n"
+    with pytest.raises(tool.ToolError, match="Ed25519"):
+        tool.decode_secret_key(text, None)
+
+
+# --- interoperability with the real minisign program (runs where it is installed) ----------
+
+
+def _minisign() -> str:
+    import shutil
+
+    path = shutil.which("minisign")
+    if path is None:
+        pytest.skip("minisign is not installed")
+    return path
+
+
+def test_real_minisign_verifies_our_signature(tmp_path: Path) -> None:
+    import subprocess
+
+    exe = _minisign()
+    tool = signing_tool()
+    key = tool.generate_key()
+    message = tmp_path / "update-manifest.json"
+    message.write_bytes(b'{"x": 1}\n')
+    sig = tmp_path / "update-manifest.json.minisig"
+    sig.write_text(tool.sign_bytes(key, message.read_bytes(), "searchmob-desktop test"))
+    pub = tool.encode_public_key(key.key_id, key.public)
+    result = subprocess.run(
+        [exe, "-V", "-P", pub, "-m", str(message), "-x", str(sig)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_app_verifies_a_real_minisign_signature(tmp_path: Path) -> None:
+    import subprocess
+
+    exe = _minisign()
+    tool = signing_tool()
+    key = tool.generate_key()
+    secret = tmp_path / "test.key"
+    secret.write_text(tool.encode_secret_key(key, None, **FAST))
+    message = tmp_path / "update-manifest.json"
+    message.write_bytes(b'{"x": 2}\n')
+    sig = tmp_path / "out.minisig"
+    result = subprocess.run(
+        [exe, "-S", "-s", str(secret), "-m", str(message), "-x", str(sig), "-t", "interop"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    pub = minisign.parse_public_key(tool.encode_public_key(key.key_id, key.public))
+    verified = minisign.verify(message.read_bytes(), sig.read_text(), [pub])
+    assert verified.trusted_comment == "interop"

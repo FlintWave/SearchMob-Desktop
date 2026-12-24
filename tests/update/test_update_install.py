@@ -543,6 +543,9 @@ def test_windows_helper_refuses_double_quotes_in_paths() -> None:
 
 def test_apply_update_starts_a_detached_helper(tmp_path: Path) -> None:
     started: list[tuple[list[str], dict[str, Any]]] = []
+    (tmp_path / "w").mkdir()
+    (tmp_path / "w" / MSI).write_bytes(b"x")
+    (tmp_path / "n.app").mkdir()
     inst = Installation(InstallKind.MACOS_APP, Method.AUTO, root=tmp_path / "S.app")
     prepared = _prepared(inst, tmp_path, staged_app=tmp_path / "n.app", staging_dir=tmp_path / "s")
     apply_update(prepared, pid=7, popen=lambda argv, **kw: started.append((argv, kw)))
@@ -615,3 +618,32 @@ def test_successful_attempt_clears_records() -> None:
 def test_reconcile_without_records_is_a_no_op() -> None:
     prefs = UserPreferences()
     assert reconcile_attempt(prefs, CURRENT) is prefs
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_symlinked_or_missing_staged_files_are_refused(tmp_path: Path) -> None:
+    from searchmob_desktop.update_install import check_prepared
+
+    work = tmp_path / "w"
+    work.mkdir()
+    real = work / MSI
+    real.write_bytes(b"x")
+    check_prepared(_prepared(WIN_USER, tmp_path))
+    real.unlink()
+    elsewhere = tmp_path / "elsewhere.msi"
+    elsewhere.write_bytes(b"evil")
+    real.symlink_to(elsewhere)
+    with pytest.raises(UpdateInstallError):
+        check_prepared(_prepared(WIN_USER, tmp_path))
+    with pytest.raises(UpdateInstallError):
+        apply_update(_prepared(WIN_USER, tmp_path), pid=1, popen=lambda *a, **k: None)
+    real.unlink()
+    with pytest.raises(UpdateInstallError):
+        check_prepared(_prepared(WIN_USER, tmp_path))
+
+
+def test_cleanup_leftovers_never_raises(tmp_path: Path) -> None:
+    from searchmob_desktop.update_install import cleanup_leftovers
+
+    mac = Installation(InstallKind.MACOS_APP, Method.AUTO, root=tmp_path / "missing" / "S.app")
+    assert cleanup_leftovers(mac) >= 0
