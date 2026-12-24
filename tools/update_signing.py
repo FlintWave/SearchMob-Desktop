@@ -6,8 +6,10 @@ Subcommands:
   keygen    Make the main and backup keypairs in a folder OUTSIDE this repo. Prints only the
             public keys and the `gh secret set` commands. Run this yourself, on a trusted machine.
   manifest  Write update-manifest.json for the staged release assets (CI, no secrets).
-  sign      Sign the manifest with the key in $UPDATE_SIGNING_KEY (CI signing job only).
-  verify    Verify a signed manifest with the public keys compiled into the app (CI publish job).
+  sign      Check the manifest describes this tag, then sign it with the key in
+            $UPDATE_SIGNING_KEY (CI signing job only).
+  verify    Verify a signed manifest with the public keys compiled into the app and, with --dist,
+            that every installer matches its size and SHA-256 (CI publish job).
 
 Keys and signatures use the minisign Ed25519 formats (https://jedisct1.github.io/minisign/), so
 `minisign -V -P <public key> -m update-manifest.json` also verifies a release by hand. This tool
@@ -15,7 +17,12 @@ makes Ed25519 keys and prehashed (`ED`) signatures itself and never calls the mi
 the result does not depend on its version. Minisign 2 makes SLH-DSA keys by default; a key made
 with it only works here if it was made with `minisign -G -E` (Ed25519), and any other key is
 refused with a clear error. Secret keys are encrypted with scrypt as minisign does unless
-`--no-password` is given.
+`--no-password` is given; the main and backup keys get separate passwords, so the backup kept
+offline stays safe if the main key's password leaks with the release secret.
+
+Release-candidate tags (vYY.MM.VV-rc.N) are signed too, so a test release exercises the whole
+pipeline, but the app never installs them: it only reads the latest full release and refuses a
+manifest whose tag carries a suffix.
 
 Only the standard library and `cryptography` are needed. Nothing here ever prints a secret key or
 password.
@@ -40,7 +47,12 @@ from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_ID = "searchmob-desktop"
-INSTALLER_SUFFIXES = (".dmg", ".msi", ".deb", ".rpm", ".flatpak")
+# Installers described by the signed manifest: exactly one of each. The Flatpak is published (and
+# listed in SHA256SUMS) but not in the manifest: the app never installs it, it only links to it,
+# and it is the one build not made from the hash-locked dependency files.
+MANIFEST_SUFFIXES = (".dmg", ".msi", ".deb", ".rpm")
+_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", re.ASCII)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 MANIFEST_NAME = "update-manifest.json"
 SIGNATURE_NAME = "update-manifest.json.minisig"
 
@@ -145,9 +157,20 @@ def decode_secret_key(text: str, password: str | None) -> SecretKey:
     elif kdf != KDF_NONE:
         raise ToolError("The signing key uses an unknown key derivation.")
     key_id, seed, public, chk = keynum[:8], keynum[8:40], keynum[40:72], keynum[72:104]
-    if not secrets.compare_digest(chk, _checksum(key_id, seed, public)):
+    if kdf == KDF_NONE and chk == bytes(32):
+        # minisign 0.12 leaves the checksum zero in unencrypted (-W) keys; check the key pair
+        # itself instead.
+        if _public_from_seed(seed) != public:
+            raise ToolError("The signing key is damaged.")
+    elif not secrets.compare_digest(chk, _checksum(key_id, seed, public)):
         raise ToolError("Wrong password, or the signing key is damaged.")
     return SecretKey(key_id=key_id, seed=seed, public=public)
+
+
+def _public_from_seed(seed: bytes) -> bytes:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
 
 
 def encode_public_key(key_id: bytes, public: bytes) -> str:
@@ -249,10 +272,18 @@ def keygen(
     out_dir: Path,
     password: str | None,
     *,
+    backup_password: str | None = None,
     opslimit: int = OPSLIMIT_SENSITIVE,
     memlimit: int = MEMLIMIT_SENSITIVE,
 ) -> dict[str, str]:
-    """Write main/backup keypairs into `out_dir` (outside the repo). Returns name -> public key."""
+    """Write main/backup keypairs into `out_dir` (outside the repo). Returns name -> public key.
+
+    `password` encrypts the main key, `backup_password` the backup key (None: unencrypted). They
+    must differ when both are set: the main key's password is stored as a release secret, and the
+    backup has to survive that secret leaking.
+    """
+    if password and backup_password and password == backup_password:
+        raise ToolError("Use a different password for the backup key.")
     target = out_dir.expanduser().resolve()
     reason = unsafe_key_location(target)
     if reason is not None:
@@ -265,12 +296,12 @@ def keygen(
             if (target / f"{name}{suffix}").exists():
                 raise ToolError(f"{target / (name + suffix)} already exists; not overwriting.")
     publics: dict[str, str] = {}
-    for name in ("main", "backup"):
+    for name, secret in (("main", password), ("backup", backup_password)):
         key = generate_key()
         pub = encode_public_key(key.key_id, key.public)
         _write_new(
             target / f"{name}.key",
-            encode_secret_key(key, password, opslimit=opslimit, memlimit=memlimit),
+            encode_secret_key(key, secret, opslimit=opslimit, memlimit=memlimit),
             0o600,
         )
         _write_new(
@@ -292,25 +323,98 @@ def parse_tag(tag: str) -> str:
     return ".".join(match.group(i) for i in (1, 2, 3))
 
 
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _installers(dist: Path) -> list[Path]:
+    return [
+        path
+        for path in sorted(dist.iterdir())
+        if path.is_file() and not path.is_symlink() and path.suffix.lower() in MANIFEST_SUFFIXES
+    ]
+
+
 def build_manifest(dist: Path, tag: str) -> bytes:
     version = parse_tag(tag)
     assets = []
-    for path in sorted(dist.iterdir()):
-        if not path.is_file() or path.suffix.lower() not in INSTALLER_SUFFIXES:
-            continue
-        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", path.name, re.ASCII):
+    for path in _installers(dist):
+        if not _NAME_RE.fullmatch(path.name):
             raise ToolError(f"Asset name is not sanitized: {path.name!r}")
-        digest = hashlib.sha256()
-        with path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                digest.update(chunk)
-        assets.append(
-            {"name": path.name, "size": path.stat().st_size, "sha256": digest.hexdigest()}
-        )
+        assets.append({"name": path.name, "size": path.stat().st_size, "sha256": _sha256(path)})
     if not assets:
         raise ToolError(f"No installers found in {dist}.")
     manifest = {"schema": 1, "app": APP_ID, "version": version, "tag": tag, "assets": assets}
-    return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    data = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    check_manifest(data, tag)
+    return data
+
+
+def check_manifest(data: bytes, tag: str) -> list[dict[str, object]]:
+    """Refuse a manifest that does not describe exactly this release. Returns its assets.
+
+    It must be for this app, tag and version, and list exactly one installer of each kind in
+    `MANIFEST_SUFFIXES`, with sanitized, unique names, positive sizes and SHA-256 digests.
+    """
+    version = parse_tag(tag)
+    try:
+        manifest = json.loads(data)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ToolError("The manifest is not valid JSON.") from exc
+    if not isinstance(manifest, dict):
+        raise ToolError("The manifest is not a JSON object.")
+    if (
+        manifest.get("schema") != 1
+        or manifest.get("app") != APP_ID
+        or manifest.get("tag") != tag
+        or manifest.get("version") != version
+    ):
+        raise ToolError("The manifest does not describe this tag.")
+    assets = manifest.get("assets")
+    if not isinstance(assets, list) or not assets:
+        raise ToolError("The manifest lists no installers.")
+    names: set[str] = set()
+    kinds: dict[str, int] = {}
+    for asset in assets:
+        if not isinstance(asset, dict) or set(asset) != {"name", "size", "sha256"}:
+            raise ToolError("A manifest entry is malformed.")
+        name, size, digest = asset["name"], asset["size"], asset["sha256"]
+        if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
+            raise ToolError(f"Asset name is not sanitized: {name!r}")
+        if name in names:
+            raise ToolError(f"Duplicate asset name in the manifest: {name}")
+        names.add(name)
+        suffix = Path(name).suffix.lower()
+        if suffix not in MANIFEST_SUFFIXES:
+            raise ToolError(f"Not an installer the app updates from: {name}")
+        kinds[suffix] = kinds.get(suffix, 0) + 1
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ToolError(f"Bad size for {name}")
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            raise ToolError(f"Bad SHA-256 for {name}")
+    wrong = [s for s in MANIFEST_SUFFIXES if kinds.get(s) != 1]
+    if wrong:
+        raise ToolError(f"The manifest needs exactly one of each installer; check {wrong}.")
+    return assets
+
+
+def check_dist(data: bytes, tag: str, dist: Path) -> None:
+    """Every installer in `dist` is in the manifest, with the size and SHA-256 recorded there."""
+    assets = {str(a["name"]): a for a in check_manifest(data, tag)}
+    present = {path.name: path for path in _installers(dist)}
+    if set(present) != set(assets):
+        missing, extra = sorted(set(assets) - set(present)), sorted(set(present) - set(assets))
+        raise ToolError(
+            f"The installers do not match the manifest: missing {missing}, extra {extra}"
+        )
+    for name, path in present.items():
+        entry = assets[name]
+        if path.stat().st_size != entry["size"] or _sha256(path) != entry["sha256"]:
+            raise ToolError(f"{name} does not match its size or SHA-256 in the manifest.")
 
 
 # --- verify (with the app's own code) -----------------------------------------------------------
@@ -342,25 +446,30 @@ def verify(manifest: bytes, signature: str, tag: str, pubkeys: list[str] | None 
         sig = minisign.verify(manifest, signature, keys)
     except minisign.MinisignError as exc:
         raise ToolError(f"Manifest signature does not verify: {exc}") from exc
-    data = json.loads(manifest)
-    if data.get("tag") != tag or data.get("version") != parse_tag(tag) or data.get("app") != APP_ID:
-        raise ToolError("The manifest does not describe this tag.")
+    check_manifest(manifest, tag)
     return str(key_id_hex(sig.key_id))
 
 
 # --- CLI ---------------------------------------------------------------------------------------
 
 
+def _ask_password(which: str) -> str:
+    password = getpass.getpass(f"Password for the {which} key: ")
+    if not password or password != getpass.getpass("Repeat the password: "):
+        raise ToolError("Passwords were empty or did not match.")
+    return password
+
+
 def _cmd_keygen(args: argparse.Namespace) -> int:
     password: str | None = None
+    backup_password: str | None = None
     if not args.no_password:
-        password = getpass.getpass("Password for the new keys: ")
-        if not password or password != getpass.getpass("Repeat the password: "):
-            raise ToolError("Passwords were empty or did not match.")
+        password = _ask_password("main")
+        backup_password = _ask_password("backup (a different one)")
     else:
         print("WARNING: writing UNENCRYPTED secret keys.", file=sys.stderr)
     out = Path(args.out)
-    publics = keygen(out, password)
+    publics = keygen(out, password, backup_password=backup_password)
     out = out.expanduser().resolve()
     print(f"Wrote main and backup keypairs to {out} (secret keys are mode 0600).\n")
     print("Paste these into src/searchmob_desktop/update_keys.py:")
@@ -376,8 +485,9 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
             "    gh secret set UPDATE_SIGNING_KEY_PASSWORD --env release"
             " -R FlintWave/SearchMob-Desktop"
         )
-        print("    (it prompts for the password; type the one you just chose)")
-    print("\nKeep backup.key offline. Never commit either .key file.")
+        print("    (it prompts for the password; type the main key's password)")
+    print("\nKeep backup.key and its password offline, apart from each other. Never commit either")
+    print(".key file.")
     return 0
 
 
@@ -392,9 +502,12 @@ def _cmd_sign(args: argparse.Namespace) -> int:
     key_text = os.environ.get(args.key_env, "")
     if not key_text.strip():
         raise ToolError(f"${args.key_env} is not set; add the secret to the release environment.")
+    message = Path(args.file).read_bytes()
+    # Sign only a manifest that describes this exact release (tag, version, app, one installer
+    # of each kind): a reviewer approves the tag, so the signature must not cover anything else.
+    check_manifest(message, args.tag)
     password = os.environ.get(args.password_env) or None
     key = decode_secret_key(key_text, password)
-    message = Path(args.file).read_bytes()
     comment = f"{APP_ID} {args.tag} file:{Path(args.file).name}"
     Path(args.out).write_text(sign_bytes(key, message, comment), encoding="utf-8")
     print(f"Signed {Path(args.file).name} with key {key_id_hex(key.key_id)}")
@@ -402,12 +515,12 @@ def _cmd_sign(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    key = verify(
-        Path(args.file).read_bytes(),
-        Path(args.signature).read_text(encoding="utf-8"),
-        args.tag,
-    )
+    data = Path(args.file).read_bytes()
+    key = verify(data, Path(args.signature).read_text(encoding="utf-8"), args.tag)
     print(f"Manifest for {args.tag} verifies with key {key}")
+    if args.dist:
+        check_dist(data, args.tag, Path(args.dist))
+        print(f"Every installer in {args.dist} matches the manifest")
     return 0
 
 
@@ -438,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--file", required=True)
     p.add_argument("--signature", required=True)
     p.add_argument("--tag", required=True)
+    p.add_argument("--dist", help="also check the installers in this folder against the manifest")
     p.set_defaults(func=_cmd_verify)
 
     args = parser.parse_args(argv)
