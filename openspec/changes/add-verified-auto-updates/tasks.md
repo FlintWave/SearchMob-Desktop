@@ -1,0 +1,60 @@
+# Tasks: add-verified-auto-updates
+
+Built on branch `fix/verified-updates`.
+
+## 0. Unblock CI
+
+- [x] Fix the pre-existing ruff format/import failures and the `[tool.briefcase]` version drift
+      that keep `main` red.
+
+## 1. Verification core
+
+- [x] `minisign.py`: parse minisign public keys and signatures; verify prehashed `ED` file
+      signature and the trusted-comment global signature with `cryptography` Ed25519.
+- [x] `update_keys.py`: main and backup public keys as clearly marked placeholders; placeholders
+      are ignored by the verifier.
+- [x] `update_manifest.py`: parse and verify the manifest (schema, app id, tag, version, rollback
+      floor, asset name/size/hash rules).
+- [x] Tests with throwaway keys made at test time: good signature, tampered manifest, tampered
+      trusted comment, wrong key, legacy `Ed` refused, placeholder keys, tag/version mismatch,
+      downgrade and rollback refusal, bad asset entries.
+
+## 2. Network and download
+
+- [x] `update.py`: `make_update_client()` (fixed UA, HTTPS and host allowlist on every hop, no
+      cookies, no env proxies); release tag, draft/prerelease fields; manifest asset lookup.
+- [x] `update_download.py`: bounded small-file fetch; asset download into a private `mkdtemp`
+      with exact size and SHA-256 checks; cleanup on failure.
+- [x] Tests: redirect to HTTP refused, foreign host refused, size and hash mismatch, oversized
+      body, temp dir is 0700 and removed on failure, no-manifest release returns link-only.
+
+## 3. Install and restart
+
+- [x] `update_install.py`: install detection, per-platform plan, macOS staging, helper command
+      construction, `is_idle()`, attempted/failed version bookkeeping.
+- [x] `server/activity.py` + middleware hook: count in-flight served searches.
+- [x] Prefs: `update_auto_install`, `update_highest_seen_code`, `update_attempted_version`,
+      `update_failed_version`.
+- [x] Main window: auto prepare on check, idle timer, banner states, Restart now, hand-off and
+      link fallbacks; Settings: "Install updates automatically".
+- [x] CLI: use the update client.
+- [x] Tests: detection per platform, helper scripts take paths as data, idle rules, off switch,
+      failed-attempt bookkeeping, banner wiring.
+
+## 4. Release pipeline
+
+- [x] `tools/update_signing.py`: `keygen` (outside the repo, encrypted minisign keys, prints only
+      public keys and the `gh secret set` command), `manifest`, `sign`, `verify`.
+- [x] `tools/release-signing-requirements.txt`: hash-pinned `cryptography`, `cffi`, `pycparser`.
+- [x] `release.yml`: tag-only trigger, version job, non-interactive Briefcase with Linux
+      `--adhoc-sign`, macOS `cryptography<49`, manifest job, `release`-environment sign job,
+      verify-then-publish job.
+- [x] Tests: keygen refuses a folder inside the repo, sign/verify round trip, encrypted key round
+      trip, manifest writer output.
+
+## 5. Docs and verification
+
+- [x] `SECURITY.md`, `README.md`, `CHANGELOG.md` describe the signed updates and what stays manual.
+- [x] ruff, mypy, pytest green locally and in the "Lint and test" check.
+- [ ] Owner: create keys, environment and secrets, paste public keys (see design "Owner steps").
+- [ ] Owner: try one real update on Windows and macOS before relying on it.
